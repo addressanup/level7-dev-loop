@@ -50,16 +50,22 @@ type Adapter struct {
 	now      func() time.Time
 }
 
+type SyncOptions struct {
+	Rebuild bool
+}
+
 type vectorFile struct {
 	Schema    int            `json:"schema"`
+	Provider  string         `json:"provider,omitempty"`
 	Revision  int            `json:"revision"`
 	Dimension int            `json:"dimension"`
 	Vectors   []vectorRecord `json:"vectors"`
 }
 
 type vectorRecord struct {
-	NodeID string    `json:"node_id"`
-	Values []float32 `json:"values"`
+	NodeID     string    `json:"node_id"`
+	TextDigest string    `json:"text_digest,omitempty"`
+	Values     []float32 `json:"values"`
 }
 
 type memoryManifest struct {
@@ -110,6 +116,10 @@ func NewWith(resolve func(string) (processadapter.Executable, error), run func(c
 }
 
 func (adapter Adapter) Sync(ctx context.Context, root, commonDirectory string, policy orchestrationconfig.Memory) (domain.MemoryGraph, error) {
+	return adapter.SyncWithOptions(ctx, root, commonDirectory, policy, SyncOptions{})
+}
+
+func (adapter Adapter) SyncWithOptions(ctx context.Context, root, commonDirectory string, policy orchestrationconfig.Memory, options SyncOptions) (domain.MemoryGraph, error) {
 	physicalRoot, err := filepath.EvalSymlinks(root)
 	if err != nil || !filepath.IsAbs(physicalRoot) || physicalRoot != filepath.Clean(root) {
 		return domain.MemoryGraph{}, errors.New("memory root is unsafe")
@@ -162,10 +172,18 @@ func (adapter Adapter) Sync(ctx context.Context, root, commonDirectory string, p
 		digest := fmt.Sprintf("sha256:%x", sha256.Sum256(data))
 		segmentID := stableID("segment", relative, digest, fmt.Sprint(parserRevision))
 		segmentPath := "memory/segments/" + strings.TrimPrefix(segmentID, "sha256:") + ".json"
-		segment, loadErr := loadSegment(commonDirectory, segmentPath, relative, digest)
+		var segment graphSegment
+		loadErr := errors.New("rebuild requested")
+		if !options.Rebuild {
+			segment, loadErr = loadSegment(commonDirectory, segmentPath, relative, digest)
+		}
 		if loadErr != nil {
 			segment = buildSegment(relative, digest, data)
-			if err := saveImmutable(commonDirectory, segmentPath, segment, maxSegmentBytes); err != nil && !errors.Is(err, os.ErrExist) {
+			if options.Rebuild {
+				if err := save(commonDirectory, segmentPath, segment, maxSegmentBytes); err != nil {
+					return domain.MemoryGraph{}, err
+				}
+			} else if err := saveImmutable(commonDirectory, segmentPath, segment, maxSegmentBytes); err != nil && !errors.Is(err, os.ErrExist) {
 				return domain.MemoryGraph{}, err
 			}
 		}
@@ -186,32 +204,10 @@ func (adapter Adapter) Sync(ctx context.Context, root, commonDirectory string, p
 		}
 		return builder.edges[i].To < builder.edges[j].To
 	})
-	graph := domain.MemoryGraph{Schema: domain.OrchestrationSchema, RepositoryHead: head, EmbeddingProvider: "apple_natural_language:unavailable", Nodes: builder.nodes, Edges: builder.edges, UpdatedAtUTC: adapter.now().UTC().Format(time.RFC3339), Next: "run l7 sync --query <text>"}
+	graph := domain.MemoryGraph{Schema: domain.OrchestrationSchema, RepositoryHead: head, EmbeddingProvider: "unavailable", Nodes: builder.nodes, Edges: builder.edges, UpdatedAtUTC: adapter.now().UTC().Format(time.RFC3339), Next: "run l7 sync --query <text>"}
 	vectors := vectorFile{Schema: domain.OrchestrationSchema, Vectors: []vectorRecord{}}
 	if adapter.embedder != nil && len(graph.Nodes) > 0 {
-		texts := make([]string, len(graph.Nodes))
-		for index, node := range graph.Nodes {
-			texts[index] = strings.TrimSpace(node.Kind + " " + node.Path + " " + node.Name + " " + node.Summary)
-		}
-		revision, dimension, values, embedErr := adapter.embedder.Embed(ctx, texts)
-		if embedErr == nil && revision > 0 && dimension > 0 && len(values) == len(graph.Nodes) {
-			valid := true
-			for index, vector := range values {
-				if len(vector) != dimension {
-					valid = false
-					break
-				}
-				vectors.Vectors = append(vectors.Vectors, vectorRecord{NodeID: graph.Nodes[index].ID, Values: vector})
-			}
-			if valid {
-				vectors.Revision, vectors.Dimension = revision, dimension
-				graph.EmbeddingProvider = "apple_natural_language"
-				graph.EmbeddingRevision = revision
-				graph.EmbeddingDimension = dimension
-			} else {
-				vectors.Vectors = []vectorRecord{}
-			}
-		}
+		vectors, graph.EmbeddingProvider, graph.EmbeddingRevision, graph.EmbeddingDimension = adapter.syncVectors(ctx, commonDirectory, graph.Nodes, options.Rebuild)
 	}
 	if err := save(commonDirectory, "memory/graph.json", graph, maxGraphBytes); err != nil {
 		return domain.MemoryGraph{}, err
@@ -228,6 +224,83 @@ func (adapter Adapter) Sync(ctx context.Context, root, commonDirectory string, p
 		return domain.MemoryGraph{}, err
 	}
 	return graph, nil
+}
+
+func nodeEmbedText(node domain.MemoryNode) string {
+	return strings.TrimSpace(node.Kind + " " + node.Path + " " + node.Name + " " + node.Summary)
+}
+
+func (adapter Adapter) syncVectors(ctx context.Context, commonDirectory string, nodes []domain.MemoryNode, rebuild bool) (vectorFile, string, int, int) {
+	cached := make(map[string]vectorRecord)
+	var existing vectorFile
+	haveCache := false
+	if !rebuild && load(commonDirectory, "memory/vectors.json", &existing, maxVectorBytes) == nil && existing.Schema == domain.OrchestrationSchema && existing.Revision > 0 && existing.Dimension > 0 {
+		haveCache = true
+		for _, record := range existing.Vectors {
+			if len(record.Values) == existing.Dimension && record.TextDigest != "" {
+				cached[record.NodeID] = record
+			}
+		}
+	}
+	texts := make([]string, len(nodes))
+	digests := make([]string, len(nodes))
+	missingIndices := make([]int, 0, len(nodes))
+	missingTexts := make([]string, 0, len(nodes))
+	for index, node := range nodes {
+		texts[index] = nodeEmbedText(node)
+		digests[index] = stableID("embed", texts[index])
+		if record, ok := cached[node.ID]; !ok || record.TextDigest != digests[index] {
+			missingIndices = append(missingIndices, index)
+			missingTexts = append(missingTexts, texts[index])
+		}
+	}
+	// Fast path: every node already has a current cached vector.
+	if haveCache && len(missingTexts) == 0 {
+		records := make([]vectorRecord, len(nodes))
+		for index, node := range nodes {
+			records[index] = cached[node.ID]
+		}
+		provider := existing.Provider
+		if provider == "" {
+			provider = embedderProviderName(adapter.embedder)
+		}
+		return vectorFile{Schema: domain.OrchestrationSchema, Provider: provider, Revision: existing.Revision, Dimension: existing.Dimension, Vectors: records}, provider, existing.Revision, existing.Dimension
+	}
+	revision, dimension, embedded, err := adapter.embedder.Embed(ctx, missingTexts)
+	if err != nil || revision <= 0 || dimension <= 0 || len(embedded) != len(missingTexts) {
+		return vectorFile{Schema: domain.OrchestrationSchema, Vectors: []vectorRecord{}}, "unavailable", 0, 0
+	}
+	provider := embedderProviderName(adapter.embedder)
+	// If embedder revision/dimension/provider shifted since cache, embed all nodes cleanly.
+	if haveCache && (revision != existing.Revision || dimension != existing.Dimension || (existing.Provider != "" && existing.Provider != provider)) && len(missingTexts) < len(nodes) {
+		revision, dimension, embedded, err = adapter.embedder.Embed(ctx, texts)
+		if err != nil || revision <= 0 || dimension <= 0 || len(embedded) != len(nodes) {
+			return vectorFile{Schema: domain.OrchestrationSchema, Vectors: []vectorRecord{}}, "unavailable", 0, 0
+		}
+		provider = embedderProviderName(adapter.embedder)
+		records := make([]vectorRecord, 0, len(nodes))
+		for index, vector := range embedded {
+			if len(vector) != dimension {
+				return vectorFile{Schema: domain.OrchestrationSchema, Vectors: []vectorRecord{}}, "unavailable", 0, 0
+			}
+			records = append(records, vectorRecord{NodeID: nodes[index].ID, TextDigest: digests[index], Values: vector})
+		}
+		return vectorFile{Schema: domain.OrchestrationSchema, Provider: provider, Revision: revision, Dimension: dimension, Vectors: records}, provider, revision, dimension
+	}
+	records := make([]vectorRecord, len(nodes))
+	for index, node := range nodes {
+		if record, ok := cached[node.ID]; ok && record.TextDigest == digests[index] {
+			records[index] = record
+		}
+	}
+	for offset, nodeIndex := range missingIndices {
+		vector := embedded[offset]
+		if len(vector) != dimension {
+			return vectorFile{Schema: domain.OrchestrationSchema, Vectors: []vectorRecord{}}, "unavailable", 0, 0
+		}
+		records[nodeIndex] = vectorRecord{NodeID: nodes[nodeIndex].ID, TextDigest: digests[nodeIndex], Values: vector}
+	}
+	return vectorFile{Schema: domain.OrchestrationSchema, Provider: provider, Revision: revision, Dimension: dimension, Vectors: records}, provider, revision, dimension
 }
 
 func (adapter Adapter) Query(ctx context.Context, commonDirectory, query string, limit int) ([]domain.MemoryMatch, error) {
@@ -254,34 +327,68 @@ func (adapter Adapter) Query(ctx context.Context, commonDirectory, query string,
 	for _, record := range vectors.Vectors {
 		vectorByNode[record.NodeID] = record.Values
 	}
-	terms := terms(query)
-	lexicalHits := make(map[string]int)
+	queryTerms := codeTerms(query)
+	totalDocs := float64(max(1, len(graph.Nodes)))
+	lexicalScores := make(map[string]int)
+	lexicalTermHits := make(map[string]map[string]bool)
 	var lexical lexicalFile
 	if load(commonDirectory, "memory/lexical.json", &lexical, maxIndexBytes) == nil && lexical.Schema == domain.OrchestrationSchema {
-		for _, term := range terms {
-			for _, nodeID := range lexical.Terms[term] {
-				lexicalHits[nodeID] += 100
+		for _, term := range queryTerms {
+			postings := lexical.Terms[term]
+			if len(postings) == 0 {
+				continue
+			}
+			df := float64(len(postings))
+			idf := math.Log(1.0 + (totalDocs-df+0.5)/(df+0.5))
+			weight := max(25, int(math.Round(idf*100)))
+			for _, nodeID := range postings {
+				lexicalScores[nodeID] += weight
+				if lexicalTermHits[nodeID] == nil {
+					lexicalTermHits[nodeID] = make(map[string]bool)
+				}
+				lexicalTermHits[nodeID][term] = true
 			}
 		}
 	}
 	matches := []domain.MemoryMatch{}
 	for _, node := range graph.Nodes {
+		lowerName := strings.ToLower(node.Name)
+		lowerPath := strings.ToLower(node.Path)
 		haystack := strings.ToLower(node.Path + " " + node.Name + " " + node.Summary + " " + node.Kind)
-		score := lexicalHits[node.ID]
+		nameTerms := termSet(codeTerms(node.Name))
+		pathTerms := termSet(codeTerms(node.Path))
+		score := lexicalScores[node.ID]
 		why := []string{}
-		for _, term := range terms {
-			if strings.Contains(haystack, term) {
-				if lexicalHits[node.ID] == 0 {
-					score += 100
+		matchedTerms := 0
+		for _, term := range queryTerms {
+			hit := lexicalTermHits[node.ID][term]
+			if hit || strings.Contains(haystack, term) {
+				matchedTerms++
+				if !hit {
+					score += 60
 				}
 				why = append(why, "lexical:"+term)
 			}
+			if lowerName == term {
+				score += 250
+				why = append(why, "exact-name:"+term)
+			} else if nameTerms[term] {
+				score += 100
+				why = append(why, "name:"+term)
+			} else if pathTerms[term] || strings.Contains(lowerPath, term) {
+				score += 60
+				why = append(why, "path:"+term)
+			}
+		}
+		if len(queryTerms) > 1 && matchedTerms == len(queryTerms) {
+			score += 120
+			why = append(why, "all-terms")
 		}
 		if len(queryVector) > 0 {
 			if vector := vectorByNode[node.ID]; len(vector) == len(queryVector) {
-				semantic := int((cosine(queryVector, vector) + 1) * 50)
-				if semantic > 0 {
-					score += semantic
+				sim := cosine(queryVector, vector)
+				if sim > 0.15 {
+					score += int(math.Round(sim * 120))
 					why = append(why, "local-semantic")
 				}
 			}
@@ -696,23 +803,67 @@ func bounded(value string, limit int) string {
 	}
 	return value[:limit]
 }
-func terms(value string) []string {
+func codeTerms(value string) []string {
 	seen := make(map[string]bool)
 	result := []string{}
-	for _, term := range strings.Fields(strings.ToLower(value)) {
-		term = strings.Trim(term, ".,:;()[]{}\"'")
-		if len(term) >= 2 && !seen[term] {
-			seen[term] = true
-			result = append(result, term)
+	add := func(token string) {
+		token = strings.ToLower(strings.TrimSpace(token))
+		if len(token) >= 2 && !seen[token] {
+			seen[token] = true
+			result = append(result, token)
+		}
+	}
+	for _, field := range strings.FieldsFunc(value, func(character rune) bool {
+		return !(unicode.IsLetter(character) || unicode.IsDigit(character))
+	}) {
+		add(field)
+		for _, part := range splitCamelCase(field) {
+			add(part)
 		}
 	}
 	return result
 }
 
+func splitCamelCase(identifier string) []string {
+	runes := []rune(identifier)
+	if len(runes) < 2 {
+		return nil
+	}
+	parts := []string{}
+	start := 0
+	for index := 1; index < len(runes); index++ {
+		prev, curr := runes[index-1], runes[index]
+		boundary := false
+		if unicode.IsLower(prev) && unicode.IsUpper(curr) {
+			boundary = true
+		} else if unicode.IsUpper(prev) && unicode.IsUpper(curr) && index+1 < len(runes) && unicode.IsLower(runes[index+1]) {
+			boundary = true
+		} else if unicode.IsLetter(prev) != unicode.IsLetter(curr) {
+			boundary = true
+		}
+		if boundary {
+			parts = append(parts, string(runes[start:index]))
+			start = index
+		}
+	}
+	if start > 0 {
+		parts = append(parts, string(runes[start:]))
+	}
+	return parts
+}
+
+func termSet(values []string) map[string]bool {
+	set := make(map[string]bool, len(values))
+	for _, value := range values {
+		set[value] = true
+	}
+	return set
+}
+
 func buildLexicalIndex(nodes []domain.MemoryNode) map[string][]string {
 	index := make(map[string][]string)
 	for _, node := range nodes {
-		for _, term := range terms(node.Path + " " + node.Name + " " + node.Summary + " " + node.Kind) {
+		for _, term := range codeTerms(node.Path + " " + node.Name + " " + node.Summary + " " + node.Kind) {
 			index[term] = append(index[term], node.ID)
 		}
 	}
@@ -781,16 +932,11 @@ func syncLock(common string) (func(), error) {
 	if err := localfile.EnsureDirectory(directory, 0o700); err != nil {
 		return nil, err
 	}
-	path := filepath.Join(directory, ".sync.lock")
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	lock, err := localfile.AcquireLock(filepath.Join(directory, ".sync.lock"))
 	if err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return nil, errors.New("memory sync is already running; retry after it completes")
-		}
-		return nil, err
+		return nil, errors.New("memory sync is already running; retry after it completes")
 	}
-	_ = file.Close()
-	return func() { _ = os.Remove(path) }, nil
+	return func() { _ = lock.Close() }, nil
 }
 func load(common, relative string, target any, maximum int) error {
 	root, err := memoryRoot(common)

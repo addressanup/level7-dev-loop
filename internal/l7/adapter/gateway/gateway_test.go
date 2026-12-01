@@ -120,6 +120,63 @@ func TestOpenAIWorkerUsesBrokerAndRequiresFinish(t *testing.T) {
 	}
 }
 
+func TestOpenAIWorkerUsesStatelessHistoryAndStrictRoleSchemas(t *testing.T) {
+	t.Setenv("L7_GATEWAY_KEY", "super-secret-value")
+	turn := 0
+	client := NewWith(doFunc(func(request *http.Request) (*http.Response, error) {
+		turn++
+		var payload map[string]any
+		if err := json.NewDecoder(request.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload["store"] != false {
+			t.Fatalf("turn %d store=%v, want false", turn, payload["store"])
+		}
+		if _, hasPrev := payload["previous_response_id"]; hasPrev {
+			t.Fatalf("turn %d sent previous_response_id alongside store:false", turn)
+		}
+		tools, _ := payload["tools"].([]any)
+		for _, raw := range tools {
+			tool, _ := raw.(map[string]any)
+			params, _ := tool["parameters"].(map[string]any)
+			props, _ := params["properties"].(map[string]any)
+			req, _ := params["required"].([]any)
+			if tool["strict"] == true && len(props) != len(req) {
+				t.Fatalf("strict OpenAI tool %q has %d properties but %d required fields", tool["name"], len(props), len(req))
+			}
+		}
+		items, _ := payload["input"].([]any)
+		if turn == 1 {
+			if len(items) != 1 {
+				t.Fatalf("turn 1 input len=%d, want 1", len(items))
+			}
+			return response(200, `{"id":"r1","output":[{"type":"function_call","call_id":"c1","name":"git_diff","arguments":"{\"base\":null,\"head\":null}"}]}`), nil
+		}
+		if len(items) != 3 {
+			t.Fatalf("turn 2 stateless input len=%d, want 3 (user + call + output)", len(items))
+		}
+		return response(200, `{"id":"r2","output":[{"type":"function_call","call_id":"c2","name":"finish","arguments":"{\"outcome\":\"complete\",\"summary\":\"Done.\",\"findings\":[]}"}]}`), nil
+	}), nil, nil, time.Now)
+	provider := openAIProvider()
+	provider.CatalogURL = "https://gateway.example/v1/l7-models"
+	provider.Models = nil
+	result, err := client.Run(context.Background(), Assignment{Provider: provider, Model: "catalog-model", Effort: domain.EffortMedium, Prompt: "Implement.", Reviewer: false}, brokerFunc(func(context.Context, string, []byte) ([]byte, error) {
+		return []byte(`{"ok":true,"content":""}`), nil
+	}))
+	if err != nil || result.Summary != "Done." || turn != 2 {
+		t.Fatalf("result=%#v turn=%d err=%v", result, turn, err)
+	}
+	// Verify reviewer tools omit apply_patch and run_command and require decision in finish.
+	for _, tools := range [][]any{openAITools(true), anthropicTools(true)} {
+		for _, raw := range tools {
+			tool, _ := raw.(map[string]any)
+			if tool["name"] == "apply_patch" || tool["name"] == "run_command" {
+				t.Fatalf("reviewer tools exposed mutating tool %q", tool["name"])
+			}
+		}
+	}
+}
+
 func TestAnthropicWorkerEnforcesReviewerDecision(t *testing.T) {
 	t.Setenv("L7_ANTHROPIC_KEY", "super-secret-value")
 	provider := anthropicProvider()
@@ -188,6 +245,35 @@ func TestKeychainErrorDoesNotExposeProcessOutput(t *testing.T) {
 	_, err := client.credential(context.Background(), orchestrationconfig.Credential{Source: "keychain", Reference: "service/account"})
 	if err == nil || strings.Contains(err.Error(), "secret-value") {
 		t.Fatalf("unsafe error: %v", err)
+	}
+}
+
+func TestKeychainCredentialUsesSecretToolOnLinux(t *testing.T) {
+	var calledName string
+	var calledArgs []string
+	client := NewWith(doFunc(func(*http.Request) (*http.Response, error) { t.Fatal("HTTP called"); return nil, nil }),
+		func(name string) (processadapter.Executable, error) {
+			calledName = name
+			return processadapter.Executable{Path: "/usr/bin/" + name, Digest: strings.Repeat("a", 64)}, nil
+		},
+		func(_ context.Context, request processadapter.Request) (processadapter.Result, error) {
+			calledArgs = append([]string(nil), request.Arguments...)
+			return processadapter.Result{ExitCode: 0, Stdout: []byte("linux-token\n")}, nil
+		}, time.Now)
+	client.osName = "linux"
+	secret, err := client.credential(context.Background(), orchestrationconfig.Credential{Source: "keychain", Reference: "l7-gateway/openai"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if secret != "linux-token" {
+		t.Fatalf("secret=%q, want linux-token", secret)
+	}
+	if calledName != "secret-tool" {
+		t.Fatalf("resolved binary=%q, want secret-tool", calledName)
+	}
+	wantArgs := "lookup service l7-gateway account openai"
+	if strings.Join(calledArgs, " ") != wantArgs {
+		t.Fatalf("args=%q, want %q", strings.Join(calledArgs, " "), wantArgs)
 	}
 }
 

@@ -70,13 +70,18 @@ without asking the user to approve the routing decision:
 
 | Intent | Internal skill |
 |---|---|
+| inspect project/provider/memory state | `l7-onboard` |
+| build or query Git-bound codebase memory | `l7-sync` |
+| security audit or remediation brief | `l7-cyber` |
 | new product or incomplete foundation | `l7-greenfield` |
 | implement feature/wave | `l7-build` |
-| run independent tasks in parallel (opt-in) | `l7-crew` |
+| run single-task or parallel autonomous work (opt-in) | `l7-crew` |
 | optional team/release audit | `l7-release` |
 | deploy | `l7-deploy` |
+| operate live product (SLOs/incidents) | `l7-ops` |
 | add feature to live product | `l7-change` |
 | review existing work | `l7-review` |
 | UI/UX | `l7-experience` |
 | pixel/spacing polish | `l7-geometry` |
 | multi-tenant story | `l7-storybook` |
+| load lean engineering rules explicitly | `l7-constitution` |

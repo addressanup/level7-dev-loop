@@ -59,9 +59,13 @@ func TestNextCrewAdmissionsRespectsWorkersAndScopes(t *testing.T) {
 	if got := NextCrewAdmissions(tasks, running, 3); !reflect.DeepEqual(got, []string{"t4"}) {
 		t.Fatalf("admissions = %v; waiting and merging tasks hold slots and scope", got)
 	}
-	settled := map[string]CrewState{"t1": CrewPaused, "t2": CrewQueued, "t3": CrewDone, "t4": CrewNeedsDecision, "t5": CrewCancelled}
+	held := map[string]CrewState{"t1": CrewPaused, "t2": CrewQueued, "t3": CrewDone, "t4": CrewNeedsDecision, "t5": CrewQueued}
+	if got := NextCrewAdmissions(tasks, held, 2); !reflect.DeepEqual(got, []string{"t5"}) {
+		t.Fatalf("admissions = %v; paused and decision-pending tasks keep their scope without a worker slot", got)
+	}
+	settled := map[string]CrewState{"t1": CrewDone, "t2": CrewQueued, "t3": CrewDone, "t4": CrewCancelled, "t5": CrewCancelled}
 	if got := NextCrewAdmissions(tasks, settled, 1); !reflect.DeepEqual(got, []string{"t2"}) {
-		t.Fatalf("admissions = %v; paused, decided, and terminal tasks free their scope", got)
+		t.Fatalf("admissions = %v; terminal tasks free their scope", got)
 	}
 	if got := NextCrewAdmissions(tasks, queued, 0); len(got) != 0 {
 		t.Fatalf("admissions with no workers = %v", got)
@@ -92,8 +96,8 @@ func TestCrewStateClassification(t *testing.T) {
 	if !CrewAttached.Valid() || CrewAttached.Active() || CrewAttached.Terminal() || CrewAttached.NeedsAttention() || !CrewAttached.HoldsScope() {
 		t.Fatal("an attached task must hold its scope without being active, terminal, or a reason to wake the liaison")
 	}
-	if CrewPaused.HoldsScope() || CrewQueued.HoldsScope() || !CrewRunning.HoldsScope() {
-		t.Fatal("scope holding must follow active and attached states")
+	if !CrewPaused.HoldsScope() || !CrewNeedsDecision.HoldsScope() || CrewQueued.HoldsScope() || CrewDone.HoldsScope() || CrewCancelled.HoldsScope() || !CrewRunning.HoldsScope() {
+		t.Fatal("scope holding must include active, attached, open-PR, paused, and decision-pending states and exclude queued/terminal states")
 	}
 }
 

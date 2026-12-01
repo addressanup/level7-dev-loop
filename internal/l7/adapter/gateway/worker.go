@@ -37,7 +37,9 @@ func (client Client) Run(ctx context.Context, assignment Assignment, broker Brok
 		}
 	}
 	if !configured {
-		return Result{}, errors.New("gateway model is not configured")
+		if assignment.Provider.CatalogURL == "" || assignment.Model == "" || len(assignment.Model) > 160 || strings.ContainsAny(assignment.Model, "\x00\r\n") {
+			return Result{}, errors.New("gateway model is not configured")
+		}
 	}
 	secret, err := client.credential(ctx, assignment.Provider.Credential)
 	if err != nil {
@@ -53,12 +55,16 @@ func (client Client) Run(ctx context.Context, assignment Assignment, broker Brok
 }
 
 func (client Client) runOpenAI(ctx context.Context, assignment Assignment, broker Broker, secret string) (Result, error) {
-	input := any(assignment.Prompt)
-	previous := ""
+	input := []any{map[string]any{"role": "user", "content": assignment.Prompt}}
+	tools := openAITools(assignment.Reviewer)
 	for turn := 0; turn < maxTurns; turn++ {
-		body := map[string]any{"model": assignment.Model, "input": input, "tools": openAITools(), "tool_choice": "auto", "store": false, "reasoning": map[string]any{"effort": assignment.Effort}}
-		if previous != "" {
-			body["previous_response_id"] = previous
+		body := map[string]any{
+			"model":       assignment.Model,
+			"input":       input,
+			"tools":       tools,
+			"tool_choice": "auto",
+			"store":       false,
+			"reasoning":   map[string]any{"effort": assignment.Effort},
 		}
 		data, _, err := client.request(ctx, assignment.Provider.Endpoint, map[string]string{"content-type": "application/json", "authorization": "Bearer " + secret}, body)
 		if err != nil {
@@ -68,7 +74,10 @@ func (client Client) runOpenAI(ctx context.Context, assignment Assignment, broke
 		if json.Unmarshal(data, &response) != nil {
 			return Result{}, errors.New("OpenAI response is malformed")
 		}
-		previous, _ = response["id"].(string)
+		items, ok := response["output"].([]any)
+		if !ok {
+			return Result{}, errors.New("OpenAI output is invalid")
+		}
 		calls, err := openAICalls(response)
 		if err != nil {
 			return Result{}, err
@@ -76,7 +85,9 @@ func (client Client) runOpenAI(ctx context.Context, assignment Assignment, broke
 		if len(calls) == 0 {
 			return Result{}, errors.New("OpenAI worker stopped without finish")
 		}
-		outputs := make([]any, 0, len(calls))
+		// Maintain explicit stateless history under store: false instead of
+		// previous_response_id, which OpenAI rejects when store is false.
+		input = append(input, items...)
 		for _, call := range calls {
 			if call.Name == "finish" {
 				return finishResult(call.Arguments, assignment.Reviewer)
@@ -85,17 +96,26 @@ func (client Client) runOpenAI(ctx context.Context, assignment Assignment, broke
 			if err != nil {
 				return Result{}, errors.New("gateway broker call failed")
 			}
-			outputs = append(outputs, map[string]any{"type": "function_call_output", "call_id": call.ID, "output": string(output)})
+			input = append(input, map[string]any{"type": "function_call_output", "call_id": call.ID, "output": string(output)})
 		}
-		input = outputs
 	}
 	return Result{}, errors.New("OpenAI worker exceeded the turn limit")
 }
 
 func (client Client) runAnthropic(ctx context.Context, assignment Assignment, broker Broker, secret string) (Result, error) {
 	messages := []any{map[string]any{"role": "user", "content": assignment.Prompt}}
+	tools := anthropicTools(assignment.Reviewer)
 	for turn := 0; turn < maxTurns; turn++ {
-		body := map[string]any{"model": assignment.Model, "max_tokens": 4096, "messages": messages, "tools": anthropicTools(), "tool_choice": map[string]any{"type": "auto"}, "output_config": map[string]any{"effort": assignment.Effort}}
+		body := map[string]any{
+			"model":       assignment.Model,
+			"max_tokens":  16384,
+			"messages":    messages,
+			"tools":       tools,
+			"tool_choice": map[string]any{"type": "auto"},
+		}
+		if effort := anthropicEffort(assignment.Effort); effort != "" {
+			body["output_config"] = map[string]any{"effort": effort}
+		}
 		data, _, err := client.request(ctx, assignment.Provider.Endpoint, map[string]string{"content-type": "application/json", "x-api-key": secret, "anthropic-version": "2023-06-01"}, body)
 		if err != nil {
 			return Result{}, err
@@ -129,6 +149,17 @@ func (client Client) runAnthropic(ctx context.Context, assignment Assignment, br
 		messages = append(messages, map[string]any{"role": "assistant", "content": content}, map[string]any{"role": "user", "content": toolResults})
 	}
 	return Result{}, errors.New("Anthropic worker exceeded the turn limit")
+}
+
+func anthropicEffort(effort domain.ReasoningEffort) string {
+	switch effort {
+	case domain.EffortLow, domain.EffortMedium, domain.EffortHigh, domain.EffortMax:
+		return string(effort)
+	case domain.EffortXHigh, domain.EffortUltra:
+		return string(domain.EffortMax)
+	default:
+		return ""
+	}
 }
 
 type toolCall struct {
@@ -208,24 +239,51 @@ func finishResult(arguments []byte, reviewer bool) (Result, error) {
 	return Result{Summary: terminal.Summary, Findings: append([]string{}, terminal.Findings...), Decision: terminal.Decision}, nil
 }
 
-func toolDefinitions(openAI bool) []any {
-	definitions := []struct {
+func toolDefinitions(openAI, reviewer bool) []any {
+	type toolSpec struct {
 		name, description string
 		properties        map[string]any
 		required          []string
-	}{
-		{"list_files", "List bounded files under a scoped repository path.", map[string]any{"path": map[string]any{"type": "string"}}, []string{"path"}},
-		{"read_file", "Read a bounded slice of a scoped file.", map[string]any{"path": map[string]any{"type": "string"}, "offset": map[string]any{"type": "integer"}, "limit": map[string]any{"type": "integer"}}, []string{"path", "offset", "limit"}},
-		{"search", "Search literal text in scoped files.", map[string]any{"path": map[string]any{"type": "string"}, "query": map[string]any{"type": "string"}}, []string{"path", "query"}},
-		{"apply_patch", "Apply one validated unified patch inside scope.", map[string]any{"patch": map[string]any{"type": "string"}}, []string{"patch"}},
-		{"git_status", "Read bounded Git status.", map[string]any{}, []string{}},
-		{"git_diff", "Read bounded Git diff.", map[string]any{}, []string{}},
-		{"run_command", "Run one exact configured command by name.", map[string]any{"name": map[string]any{"type": "string"}}, []string{"name"}},
-		{"memory_query", "Query private Level 7 repository memory.", map[string]any{"query": map[string]any{"type": "string"}}, []string{"query"}},
-		{"finish", "Return the bounded terminal result.", map[string]any{"outcome": map[string]any{"type": "string", "enum": []string{"complete", "blocked"}}, "summary": map[string]any{"type": "string"}, "findings": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "decision": map[string]any{"type": "string", "enum": []string{"GO", "NO_GO"}}}, []string{"outcome", "summary", "findings"}},
+		mutating          bool
+	}
+	diffProps := map[string]any{
+		"base": map[string]any{"type": "string"},
+		"head": map[string]any{"type": "string"},
+	}
+	diffRequired := []string{}
+	if openAI {
+		diffProps = map[string]any{
+			"base": map[string]any{"type": []string{"string", "null"}},
+			"head": map[string]any{"type": []string{"string", "null"}},
+		}
+		diffRequired = []string{"base", "head"}
+	}
+	finishProps := map[string]any{
+		"outcome":  map[string]any{"type": "string", "enum": []string{"complete", "blocked"}},
+		"summary":  map[string]any{"type": "string"},
+		"findings": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+	}
+	finishRequired := []string{"outcome", "summary", "findings"}
+	if reviewer {
+		finishProps["decision"] = map[string]any{"type": "string", "enum": []string{"GO", "NO_GO"}}
+		finishRequired = append(finishRequired, "decision")
+	}
+	definitions := []toolSpec{
+		{"list_files", "List bounded files under a repository path.", map[string]any{"path": map[string]any{"type": "string"}}, []string{"path"}, false},
+		{"read_file", "Read a bounded slice of a repository file.", map[string]any{"path": map[string]any{"type": "string"}, "offset": map[string]any{"type": "integer"}, "limit": map[string]any{"type": "integer"}}, []string{"path", "offset", "limit"}, false},
+		{"search", "Search literal text in repository files.", map[string]any{"path": map[string]any{"type": "string"}, "query": map[string]any{"type": "string"}}, []string{"path", "query"}, false},
+		{"apply_patch", "Apply one validated unified patch inside scope.", map[string]any{"patch": map[string]any{"type": "string"}}, []string{"patch"}, true},
+		{"git_status", "Read bounded Git status.", map[string]any{}, []string{}, false},
+		{"git_diff", "Read bounded Git diff (working tree or between base and head commits).", diffProps, diffRequired, false},
+		{"run_command", "Run one exact configured command by name.", map[string]any{"name": map[string]any{"type": "string"}}, []string{"name"}, true},
+		{"memory_query", "Query private Level 7 repository memory.", map[string]any{"query": map[string]any{"type": "string"}}, []string{"query"}, false},
+		{"finish", "Return the bounded terminal result.", finishProps, finishRequired, false},
 	}
 	tools := make([]any, 0, len(definitions))
 	for _, definition := range definitions {
+		if reviewer && definition.mutating {
+			continue
+		}
 		schema := map[string]any{"type": "object", "additionalProperties": false, "properties": definition.properties, "required": definition.required}
 		if openAI {
 			tools = append(tools, map[string]any{"type": "function", "name": definition.name, "description": definition.description, "parameters": schema, "strict": true})
@@ -236,8 +294,8 @@ func toolDefinitions(openAI bool) []any {
 	return tools
 }
 
-func openAITools() []any    { return toolDefinitions(true) }
-func anthropicTools() []any { return toolDefinitions(false) }
+func openAITools(reviewer bool) []any    { return toolDefinitions(true, reviewer) }
+func anthropicTools(reviewer bool) []any { return toolDefinitions(false, reviewer) }
 
 func DebugResult(result Result) string {
 	return fmt.Sprintf("summary=%q findings=%d decision=%s", result.Summary, len(result.Findings), result.Decision)

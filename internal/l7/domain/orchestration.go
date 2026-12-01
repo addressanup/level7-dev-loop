@@ -78,6 +78,7 @@ type ModelCapability struct {
 	Efforts         []ReasoningEffort `json:"efforts"`
 	CostClass       int               `json:"cost_class"`
 	LatencyClass    int               `json:"latency_class"`
+	CapabilityClass int               `json:"capability_class,omitempty"`
 	Verified        bool              `json:"verified"`
 }
 
@@ -206,61 +207,4 @@ type SecurityReport struct {
 	CreatedAtUTC   string            `json:"created_at_utc"`
 	Redacted       bool              `json:"redacted"`
 	Next           string            `json:"next"`
-}
-
-type HeadlessWave struct {
-	ID                 string     `json:"id"`
-	Title              string     `json:"title"`
-	Scope              []string   `json:"scope"`
-	AcceptanceCriteria []string   `json:"acceptance_criteria"`
-	Verification       [][]string `json:"verification"`
-}
-
-type HeadlessManifest struct {
-	Schema           int            `json:"schema"`
-	ID               string         `json:"id"`
-	ObjectivePath    string         `json:"objective_path"`
-	ObjectiveDigest  string         `json:"objective_digest"`
-	BaseCommit       string         `json:"base_commit"`
-	TargetBranch     string         `json:"target_branch"`
-	RiskCeiling      RiskTier       `json:"risk_ceiling"`
-	AllowedPaths     []string       `json:"allowed_paths"`
-	AllowedCommands  [][]string     `json:"allowed_commands"`
-	ProviderPolicy   string         `json:"provider_policy"`
-	NetworkPolicy    string         `json:"network_policy"`
-	LocalMerge       bool           `json:"local_merge"`
-	StopBeforeDeploy bool           `json:"stop_before_deploy"`
-	Waves            []HeadlessWave `json:"waves"`
-	Digest           string         `json:"digest"`
-	CreatedAtUTC     string         `json:"created_at_utc"`
-	Next             string         `json:"next"`
-}
-
-type HeadlessCheckpoint struct {
-	Schema           int    `json:"schema"`
-	RunID            string `json:"run_id"`
-	ManifestDigest   string `json:"manifest_digest"`
-	Sequence         int    `json:"sequence"`
-	State            string `json:"state"`
-	WaveID           string `json:"wave_id"`
-	ProviderID       string `json:"provider_id"`
-	ModelID          string `json:"model_id"`
-	SessionID        string `json:"session_id"`
-	Worktree         string `json:"worktree"`
-	CandidateCommit  string `json:"candidate_commit"`
-	FailureSignature string `json:"failure_signature"`
-	RepeatedFailures int    `json:"repeated_failures"`
-	QuotaResetAtUTC  string `json:"quota_reset_at_utc"`
-	UpdatedAtUTC     string `json:"updated_at_utc"`
-	Next             string `json:"next"`
-}
-
-type OrchestrationDetails struct {
-	Providers  []ProviderSnapshot  `json:"providers"`
-	Route      *RouteDecision      `json:"route"`
-	Memory     *MemoryGraph        `json:"memory"`
-	Matches    []MemoryMatch       `json:"matches"`
-	Security   *SecurityReport     `json:"security"`
-	Manifest   *HeadlessManifest   `json:"manifest"`
-	Checkpoint *HeadlessCheckpoint `json:"checkpoint"`
 }

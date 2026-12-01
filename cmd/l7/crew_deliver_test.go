@@ -112,14 +112,18 @@ func TestCrewPullRequestStartRefusesWithoutGh(t *testing.T) {
 }
 
 type fakeMerger struct {
-	head string
-	err  error
+	head    string
+	outcome crew.Outcome
+	err     error
 }
 
 func (merger *fakeMerger) MergePullRequest(_ context.Context, _ domain.CrewPlan, checkpoint domain.CrewCheckpoint, head string) (crew.Outcome, error) {
 	merger.head = head
 	if merger.err != nil {
 		return crew.Outcome{}, merger.err
+	}
+	if merger.outcome.Kind != "" {
+		return merger.outcome, nil
 	}
 	return crew.Outcome{Kind: crew.OutcomeMerged, Message: "merged pull request #3"}, nil
 }
@@ -165,6 +169,15 @@ func TestCrewMergeRecordsOnlyAConfirmedExactHeadMerge(t *testing.T) {
 		t.Fatalf("a refused merge changed the task: %+v", checkpoint)
 	}
 	merger.err = nil
+	merger.outcome = crew.Outcome{Kind: crew.OutcomeDelivered, PullRequest: 3, CandidateCommit: head, Message: "queued pull request #3 at " + head[:12] + " in the merge queue"}
+	queued, err := crewMerge(context.Background(), location, configuration, store, confirmed)
+	if err != nil || queued.State != "queued" || merger.head != head {
+		t.Fatalf("queued merge = %+v head=%s err=%v", queued, merger.head, err)
+	}
+	if checkpoint, _ := store.Checkpoint(plan, ship); checkpoint.State != domain.CrewPROpen || !strings.Contains(checkpoint.Message, "merge queue") {
+		t.Fatalf("queued task must stay pr-open: %+v", checkpoint)
+	}
+	merger.outcome = crew.Outcome{}
 	merged, err := crewMerge(context.Background(), location, configuration, store, confirmed)
 	if err != nil || merged.State != "merged" || merger.head != head {
 		t.Fatalf("merge = %+v head=%s err=%v", merged, merger.head, err)

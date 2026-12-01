@@ -118,16 +118,46 @@ func TestRunnerBoundsSessionEscapedInheritedPipes(t *testing.T) {
 
 func TestMinimalEnvironmentStripsAmbientSecrets(t *testing.T) {
 	t.Setenv("L7_TEST_SECRET_TOKEN", "do-not-pass")
+	t.Setenv("OPENAI_API_KEY", "sk-secret-do-not-pass")
 	t.Setenv("USER", "level-seven-user")
-	foundUser := false
+	t.Setenv("HTTPS_PROXY", "http://proxy.internal:8080")
+	t.Setenv("http_proxy", "http://proxy.internal:8080")
+	t.Setenv("SSL_CERT_FILE", "/etc/ssl/corp.pem")
+	t.Setenv("XDG_CONFIG_HOME", "/tmp/l7-xdg")
+	t.Setenv("CODEX_HOME", "/tmp/l7-codex")
+	t.Setenv("CLAUDE_CONFIG_DIR", "/tmp/l7-claude")
+	t.Setenv("GOMODCACHE", "/tmp/l7-gomod")
+	t.Setenv("CARGO_HOME", "/tmp/l7-cargo")
+	t.Setenv("DOCKER_HOST", "unix:///tmp/docker.sock")
+	got := map[string]string{}
 	for _, entry := range MinimalEnvironment() {
-		if strings.Contains(entry, "SECRET") || strings.Contains(entry, "do-not-pass") {
+		if strings.Contains(entry, "SECRET") || strings.Contains(entry, "do-not-pass") || strings.Contains(entry, "OPENAI_API_KEY") {
 			t.Fatalf("secret inherited in %q", entry)
 		}
-		foundUser = foundUser || entry == "USER=level-seven-user"
+		key, value, _ := strings.Cut(entry, "=")
+		got[key] = value
 	}
-	if !foundUser {
-		t.Fatal("non-secret host identity required by authenticated CLIs was dropped")
+	want := map[string]string{
+		"USER":              "level-seven-user",
+		"HTTPS_PROXY":       "http://proxy.internal:8080",
+		"http_proxy":        "http://proxy.internal:8080",
+		"SSL_CERT_FILE":     "/etc/ssl/corp.pem",
+		"XDG_CONFIG_HOME":   "/tmp/l7-xdg",
+		"CODEX_HOME":        "/tmp/l7-codex",
+		"CLAUDE_CONFIG_DIR": "/tmp/l7-claude",
+		"GOMODCACHE":        "/tmp/l7-gomod",
+		"CARGO_HOME":        "/tmp/l7-cargo",
+		"DOCKER_HOST":       "unix:///tmp/docker.sock",
+	}
+	for key, expected := range want {
+		if got[key] != expected {
+			t.Fatalf("MinimalEnvironment()[%s] = %q, want %q", key, got[key], expected)
+		}
+	}
+	// Ensure MinimalEnvironment with lowercase proxy vars passes Runner validation.
+	request := helperRequest(t, "echo")
+	if _, err := (Runner{}).Run(context.Background(), request); err != nil {
+		t.Fatalf("Runner rejected MinimalEnvironment() with proxy vars: %v", err)
 	}
 }
 

@@ -351,6 +351,37 @@ func TestTier3RejectsVerificationMutationInAuditSuccessor(t *testing.T) {
 	}
 }
 
+func TestTier2IgnoresHistoricalBriefWhenBaseIsDeclared(t *testing.T) {
+	repository := newTestRepository(t)
+	oldBase := repository.rev("HEAD")
+	repository.write("docs/artifacts/changes/old-feature.md", briefDocument("old-feature", tierProduct, oldBase, "internal/old.go"))
+	repository.write("internal/old.go", "package internal\n")
+	repository.commit("feat: historical feature")
+	base := repository.rev("HEAD")
+	repository.write("internal/new.go", "package internal\n")
+	repository.commit("feat: new feature without brief")
+
+	_, findings := runController(controllerOptions{Root: repository.root, BaseRef: base, HeadRef: "HEAD", Tier: tierProduct})
+	if rules(findings)["ART-002"] == 0 {
+		t.Fatalf("Tier 2 missing brief should report ART-002 instead of reusing historical brief: %+v", findings)
+	}
+}
+
+func TestSplitScopeHandlesMultilineEntries(t *testing.T) {
+	got := splitScope("README.md\ndocs/a.md, docs/b.md\r\ncmd/l7/main.go")
+	if len(got) != 4 || got[0] != "README.md" || got[1] != "docs/a.md" || got[2] != "docs/b.md" || got[3] != "cmd/l7/main.go" {
+		t.Fatalf("splitScope() = %#v", got)
+	}
+}
+
+func TestDistributionAndBootstrapPathsRequireTier3(t *testing.T) {
+	for _, protectedPath := range []string{"scripts/l7-bootstrap.sh", "cmd/l7pack/main.go", "go.mod", "plugins/level7-dev-loop/README.md"} {
+		if !isProtected(protectedPath) {
+			t.Fatalf("expected %q to be protected", protectedPath)
+		}
+	}
+}
+
 func tierThreeImplementation(t *testing.T) (*testRepository, string) {
 	t.Helper()
 	repository, briefCommit := tierThreeBrief(t)

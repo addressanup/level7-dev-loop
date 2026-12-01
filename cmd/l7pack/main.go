@@ -37,7 +37,7 @@ type packageIdentity struct {
 
 var canonicalSkills = []string{
 	"l7-build", "l7-change", "l7-constitution", "l7-crew", "l7-cyber", "l7-deploy", "l7-experience", "l7-geometry", "l7-greenfield",
-	"l7-headless", "l7-next", "l7-onboard", "l7-ops", "l7-release", "l7-review", "l7-storybook", "l7-sync",
+	"l7-next", "l7-onboard", "l7-ops", "l7-release", "l7-review", "l7-storybook", "l7-sync",
 }
 
 type file struct {
@@ -211,7 +211,7 @@ func manifest(host string, identity packageIdentity) []byte {
 		"description": "Default-off multi-host orchestration for Codex, Claude Code, and configured API gateways.",
 		"author":      map[string]any{"name": "Level 7 Engineering"}, "homepage": "https://github.com/addressanup/level7-dev-loop#readme",
 		"repository": "https://github.com/addressanup/level7-dev-loop", "license": "MIT",
-		"keywords": []string{"orchestration", "codex", "claude-code", "memory", "security", "headless"},
+		"keywords": []string{"orchestration", "codex", "claude-code", "memory", "security", "crew"},
 	}
 	if host == "codex" {
 		value["skills"] = "./skills/"

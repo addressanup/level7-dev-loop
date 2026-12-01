@@ -98,6 +98,14 @@ func MinimalEnvironment() []string {
 	allowed := map[string]bool{
 		"HOME": true, "PATH": true, "TMPDIR": true, "LANG": true, "LC_ALL": true,
 		"TERM": true, "COLORTERM": true, "USER": true, "LOGNAME": true, "SHELL": true,
+		"HTTP_PROXY": true, "HTTPS_PROXY": true, "NO_PROXY": true,
+		"http_proxy": true, "https_proxy": true, "no_proxy": true,
+		"SSL_CERT_FILE": true, "SSL_CERT_DIR": true, "NODE_EXTRA_CA_CERTS": true,
+		"XDG_CONFIG_HOME": true, "XDG_CACHE_HOME": true, "XDG_DATA_HOME": true,
+		"CODEX_HOME": true, "CLAUDE_CONFIG_DIR": true,
+		"DOCKER_HOST": true,
+		"GOPATH":      true, "GOMODCACHE": true, "GOCACHE": true,
+		"CARGO_HOME": true, "RUSTUP_HOME": true,
 	}
 	values := make(map[string]string)
 	for _, entry := range os.Environ() {
@@ -216,7 +224,7 @@ func validateRequest(request Request) error {
 
 func safeEnvironmentKey(value string) bool {
 	for _, character := range value {
-		if (character < 'A' || character > 'Z') && (character < '0' || character > '9') && character != '_' {
+		if (character < 'A' || character > 'Z') && (character < 'a' || character > 'z') && (character < '0' || character > '9') && character != '_' {
 			return false
 		}
 	}

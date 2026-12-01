@@ -57,6 +57,7 @@ type PullRequest struct {
 	Base        string  `json:"base"`
 	MergeState  string  `json:"merge_state"`
 	MergeCommit string  `json:"merge_commit,omitempty"`
+	AutoMerge   bool    `json:"auto_merge,omitempty"`
 	Checks      []Check `json:"checks"`
 }
 
@@ -114,10 +115,11 @@ func RepositoryFromURL(value string) (string, error) {
 	return repository, nil
 }
 
-// Authenticated reports whether gh can act for the owner.
+// Authenticated reports whether gh can act for the owner on the repository's host.
 func (client Client) Authenticated(ctx context.Context) error {
-	if _, err := client.run(ctx, "auth", "status"); err != nil {
-		return errors.New("gh is not authenticated; run gh auth login")
+	host, _, _ := strings.Cut(client.repository, "/")
+	if _, err := client.run(ctx, "auth", "status", "--hostname", host); err != nil {
+		return fmt.Errorf("gh is not authenticated for %s; run gh auth login --hostname %s", host, host)
 	}
 	return nil
 }
@@ -170,7 +172,7 @@ func (client Client) View(ctx context.Context, number int) (PullRequest, error) 
 	if number < 1 {
 		return PullRequest{}, errors.New("pull request number is invalid")
 	}
-	data, err := client.run(ctx, "pr", "view", strconv.Itoa(number), "--json", "number,url,state,isDraft,headRefOid,headRefName,baseRefName,mergeStateStatus,mergeCommit,statusCheckRollup")
+	data, err := client.run(ctx, "pr", "view", strconv.Itoa(number), "--json", "number,url,state,isDraft,headRefOid,headRefName,baseRefName,mergeStateStatus,mergeCommit,autoMergeRequest,statusCheckRollup")
 	if err != nil {
 		return PullRequest{}, err
 	}
@@ -195,11 +197,22 @@ func (client Client) AddLabel(ctx context.Context, number int, label string) err
 // Merge merges one pull request with method, only while its head is head.
 // It never bypasses branch protection or enables auto-merge.
 func (client Client) Merge(ctx context.Context, number int, method, head string) error {
-	if number < 1 || !objectID.MatchString(head) || (method != "merge" && method != "squash" && method != "rebase") {
-		return errors.New("pull request merge request is invalid")
-	}
-	_, err := client.run(ctx, "pr", "merge", strconv.Itoa(number), "--"+method, "--match-head-commit", head)
+	_, err := client.MergeWithStatus(ctx, number, method, head)
 	return err
+}
+
+// MergeWithStatus merges or enqueues one pull request at head, reporting
+// whether GitHub reported adding the pull request to a merge queue.
+func (client Client) MergeWithStatus(ctx context.Context, number int, method, head string) (bool, error) {
+	if number < 1 || !objectID.MatchString(head) || (method != "merge" && method != "squash" && method != "rebase") {
+		return false, errors.New("pull request merge request is invalid")
+	}
+	result, err := client.runResult(ctx, "pr", "merge", strconv.Itoa(number), "--"+method, "--match-head-commit", head)
+	if err != nil {
+		return false, err
+	}
+	combined := strings.ToLower(string(result.Stdout) + "\n" + string(result.Stderr))
+	return strings.Contains(combined, "merge queue"), nil
 }
 
 // FailedLog returns the end of a failed GitHub Actions job log, or "" when
@@ -283,13 +296,16 @@ type ghPullRequest struct {
 	MergeCommit      *struct {
 		Oid string `json:"oid"`
 	} `json:"mergeCommit"`
-	StatusCheckRollup []ghCheck `json:"statusCheckRollup"`
+	AutoMergeRequest  json.RawMessage `json:"autoMergeRequest"`
+	StatusCheckRollup []ghCheck       `json:"statusCheckRollup"`
 }
 
 func (pull ghPullRequest) normalize() PullRequest {
 	normalized := PullRequest{
 		Number: pull.Number, URL: pull.URL, State: pull.State, Draft: pull.IsDraft, Head: pull.HeadRefOid,
-		HeadBranch: pull.HeadRefName, Base: pull.BaseRefName, MergeState: pull.MergeStateStatus, Checks: []Check{},
+		HeadBranch: pull.HeadRefName, Base: pull.BaseRefName, MergeState: pull.MergeStateStatus,
+		AutoMerge: len(pull.AutoMergeRequest) > 0 && strings.TrimSpace(string(pull.AutoMergeRequest)) != "null",
+		Checks:    []Check{},
 	}
 	if pull.MergeCommit != nil {
 		normalized.MergeCommit = pull.MergeCommit.Oid
@@ -324,6 +340,14 @@ func (check ghCheck) normalize() Check {
 }
 
 func (client Client) run(ctx context.Context, arguments ...string) ([]byte, error) {
+	result, err := client.runResult(ctx, arguments...)
+	if err != nil {
+		return nil, err
+	}
+	return result.Stdout, nil
+}
+
+func (client Client) runResult(ctx context.Context, arguments ...string) (processadapter.Result, error) {
 	if arguments[0] != "auth" {
 		arguments = append(arguments, "--repo", client.repository)
 	}
@@ -332,21 +356,31 @@ func (client Client) run(ctx context.Context, arguments ...string) ([]byte, erro
 		Environment: environment(), MaxOutputBytes: maxOutputBytes, Timeout: commandTimeout,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("gh %s did not complete: %w", arguments[0], err)
+		return processadapter.Result{}, fmt.Errorf("gh %s did not complete: %w", arguments[0], err)
 	}
 	if result.ExitCode != 0 {
-		return nil, fmt.Errorf("gh %s %s failed: %s", arguments[0], arguments[1], diagnostic(result.Stderr))
+		return processadapter.Result{}, fmt.Errorf("gh %s %s failed: %s", arguments[0], arguments[1], diagnostic(result.Stderr))
 	}
-	return result.Stdout, nil
+	return result, nil
 }
 
 // environment is the minimal process environment plus the owner's own gh
 // settings, so gh authenticates the way it does in the owner's shell.
 func environment() []string {
 	values := processadapter.MinimalEnvironment()
-	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GH_HOST", "GH_CONFIG_DIR", "XDG_CONFIG_HOME"} {
+	seen := make(map[string]bool, len(values)+8)
+	for _, entry := range values {
+		if key, _, found := strings.Cut(entry, "="); found {
+			seen[key] = true
+		}
+	}
+	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GH_HOST", "GH_CONFIG_DIR"} {
+		if seen[key] {
+			continue
+		}
 		if value := os.Getenv(key); value != "" && !strings.ContainsAny(value, "\x00\r\n") {
 			values = append(values, key+"="+value)
+			seen[key] = true
 		}
 	}
 	return append(values, "GH_PROMPT_DISABLED=1", "GH_NO_UPDATE_NOTIFIER=1", "GH_PAGER=cat")

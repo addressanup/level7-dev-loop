@@ -182,6 +182,8 @@ func (manager *Manager) recover(ctx context.Context, state State) error {
 	target := journal.From
 	if journal.To != nil && managed && record.Version == journal.To.Version && record.Root == journal.To.Root {
 		target = journal.To
+	} else if journal.To == nil && !managed {
+		target = nil
 	}
 	if err := manager.settle(ctx, port, executable, journal, target); err != nil {
 		journal.Attention = err.Error()
@@ -259,9 +261,11 @@ func samePath(left, right string) bool {
 }
 
 // switchRegistration moves the host from one registration to another under a
-// journal. Removal steps run only for registrations the host actually lists,
-// and any failure restores the previous registration and reports it.
-func (manager *Manager) switchRegistration(ctx context.Context, port HostPort, executable processadapter.Executable, operation string, from, to *Registration, observation pluginhost.Observation) error {
+// journal. Removal steps run only for registrations the host actually lists.
+// When host registration succeeds, commit persists state.json BEFORE the
+// journal is cleared so a crash in between rolls back or rolls forward cleanly
+// on the next invocation. Any host failure restores the previous registration.
+func (manager *Manager) switchRegistration(ctx context.Context, port HostPort, executable processadapter.Executable, operation string, from, to *Registration, observation pluginhost.Observation, commit func() error) error {
 	if _, found, err := loadJournal(manager.layout); err != nil || found {
 		return errors.New("an installer journal already exists; recovery must run first")
 	}
@@ -290,6 +294,13 @@ func (manager *Manager) switchRegistration(ctx context.Context, port HostPort, e
 		}
 	}
 	if runErr == nil {
+		if commit != nil {
+			if err := commit(); err != nil {
+				journal.Attention = "installer state could not be saved after host switch: " + err.Error()
+				_ = writeJournal(manager.layout, journal, false)
+				return err
+			}
+		}
 		return clearJournal(manager.layout)
 	}
 	if restoreErr := manager.settle(ctx, port, executable, journal, from); restoreErr != nil {

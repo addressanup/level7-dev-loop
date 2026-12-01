@@ -109,9 +109,9 @@ func (broker Broker) Call(ctx context.Context, name string, arguments []byte) ([
 			result, err = broker.git(ctx, []string{"status", "--short", "--untracked-files=all"})
 		}
 	case "git_diff":
-		var input emptyInput
+		var input diffInput
 		if err = decode(arguments, &input); err == nil {
-			result, err = broker.git(ctx, []string{"diff", "--no-ext-diff", "--no-textconv", "--"})
+			result, err = broker.gitDiff(ctx, input)
 		}
 	case "run_command":
 		if broker.readOnly {
@@ -137,6 +137,10 @@ func (broker Broker) Call(ctx context.Context, name string, arguments []byte) ([
 }
 
 type emptyInput struct{}
+type diffInput struct {
+	Base string `json:"base,omitempty"`
+	Head string `json:"head,omitempty"`
+}
 type pathInput struct {
 	Path string `json:"path"`
 }
@@ -179,12 +183,12 @@ func (broker Broker) listFiles(relative string) (ToolResult, error) {
 		}
 		rel = filepath.ToSlash(rel)
 		if entry.IsDir() {
-			if rel == ".git" || strings.HasPrefix(rel, ".git/") {
+			if rel == ".git" || strings.HasPrefix(rel, ".git/") || rel == "node_modules" || strings.HasPrefix(rel, "node_modules/") {
 				return filepath.SkipDir
 			}
 			return nil
 		}
-		if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() || secretPath(rel) || !broker.allowed(rel) {
+		if entry.Type()&os.ModeSymlink != 0 || !entry.Type().IsRegular() || secretPath(rel) || (!broker.readOnly && !broker.allowed(rel)) {
 			return nil
 		}
 		paths = append(paths, rel)
@@ -234,6 +238,10 @@ func (broker Broker) search(input searchInput) (ToolResult, error) {
 	hits := 0
 	for _, relative := range listing.Paths {
 		path := filepath.Join(broker.root, filepath.FromSlash(relative))
+		info, statErr := os.Stat(path)
+		if statErr != nil || !info.Mode().IsRegular() || info.Size() > int64(broker.policy.MaxOutputBytes) {
+			continue
+		}
 		data, err := os.ReadFile(path)
 		if err != nil || bytes.IndexByte(data, 0) >= 0 {
 			continue
@@ -328,6 +336,28 @@ func (broker Broker) validatePatchPath(relative string) error {
 	return nil
 }
 
+func (broker Broker) gitDiff(ctx context.Context, input diffInput) (ToolResult, error) {
+	if input.Base == "" && input.Head == "" {
+		return broker.git(ctx, []string{"diff", "--no-ext-diff", "--no-textconv", "--"})
+	}
+	if !fullGitSHA(input.Base) || !fullGitSHA(input.Head) {
+		return ToolResult{}, errors.New("git_diff base and head must both be full commit SHAs or omitted")
+	}
+	return broker.git(ctx, []string{"diff", "--no-ext-diff", "--no-textconv", input.Base, input.Head, "--"})
+}
+
+func fullGitSHA(value string) bool {
+	if len(value) != 40 && len(value) != 64 {
+		return false
+	}
+	for _, character := range value {
+		if (character < '0' || character > '9') && (character < 'a' || character > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func (broker Broker) git(ctx context.Context, arguments []string) (ToolResult, error) {
 	git, err := broker.resolve("git")
 	if err != nil {
@@ -389,7 +419,7 @@ func (broker Broker) resolvePath(relative string, requireRegular bool) (string, 
 	if relative == "." {
 		relative = ""
 	}
-	if filepath.IsAbs(relative) || relative == ".." || strings.HasPrefix(relative, "../") || strings.Contains(relative, "\\") || strings.HasPrefix(relative, ".git/") || relative == ".git" || secretPath(relative) || (relative != "" && !broker.allowed(relative)) {
+	if filepath.IsAbs(relative) || relative == ".." || strings.HasPrefix(relative, "../") || strings.Contains(relative, "\\") || strings.HasPrefix(relative, ".git/") || relative == ".git" || secretPath(relative) || (relative != "" && !broker.readOnly && !broker.allowed(relative)) {
 		return "", "", errors.New("path is outside the bounded repository scope")
 	}
 	candidate := filepath.Join(broker.root, filepath.FromSlash(relative))

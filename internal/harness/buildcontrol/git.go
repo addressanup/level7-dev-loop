@@ -102,6 +102,26 @@ func (repository gitRepository) additionCommit(head, relative string) (string, e
 	return commit, nil
 }
 
+func (repository gitRepository) briefCommitOrder(head string) (map[string]int, error) {
+	output, err := repository.run("log", "--format=%H", head, "--", "docs/artifacts/changes")
+	if err != nil {
+		return nil, err
+	}
+	order := make(map[string]int)
+	rank := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
+		commit := strings.TrimSpace(line)
+		if commit == "" {
+			continue
+		}
+		if _, exists := order[commit]; !exists {
+			order[commit] = rank
+			rank++
+		}
+	}
+	return order, nil
+}
+
 func (repository gitRepository) commonDir() (string, error) {
 	output, err := repository.run("rev-parse", "--path-format=absolute", "--git-common-dir")
 	return strings.TrimSpace(string(output)), err

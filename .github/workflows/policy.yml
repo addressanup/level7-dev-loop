@@ -2,7 +2,7 @@ name: Trusted policy
 
 on:
   pull_request_target:
-    types: [reopened, labeled, unlabeled]
+    types: [reopened, edited, labeled, unlabeled]
   pull_request_review:
     types: [submitted, dismissed]
   workflow_run:
@@ -119,7 +119,7 @@ jobs:
           fi
           change_id=$(basename "$brief" .md)
           brief_commit=$(git -C candidate log --diff-filter=A -1 --format=%H "$PR_HEAD" -- "$brief")
-          reviews=$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}/reviews")
+          reviews=$(gh api --paginate --slurp "repos/${REPOSITORY}/pulls/${PR_NUMBER}/reviews" | jq -c 'add // []')
           owner=$(printf '%s' "$reviews" | jq -r --arg actor "$L7_ACCOUNTABLE_OWNER" --arg head "$PR_HEAD" '[.[] | select(.state == "APPROVED" and .user.login == $actor and .commit_id == $head)] | last | .user.login // empty')
           audit="candidate/docs/artifacts/changes/${change_id}-audit.md"
           expected_auditor=
@@ -161,20 +161,22 @@ jobs:
           risk=${risk_labels##*-}
           body=$(printf '%s' "$pull" | jq -r '.body // ""')
 
-          checks=$(gh api "repos/${REPOSITORY}/commits/${PR_HEAD}/check-runs")
-          baseline=$(printf '%s' "$checks" | jq '[.check_runs[] | select(.name | test("^Go .* \\(baseline\\)$")) | select(.conclusion == "success")] | length')
-          macos_arm64=$(printf '%s' "$checks" | jq '[.check_runs[] | select(.name == "CLI macOS 15 (arm64)") | select(.conclusion == "success")] | length')
-          macos_amd64=$(printf '%s' "$checks" | jq '[.check_runs[] | select(.name == "CLI macOS 15 (amd64)") | select(.conclusion == "success")] | length')
-          benchmark_success=$(printf '%s' "$checks" | jq '[.check_runs[] | select(.name == "CLI paired benchmark gate") | select(.conclusion == "success")] | length')
-          benchmark_failure=$(printf '%s' "$checks" | jq '[.check_runs[] | select(.name == "CLI paired benchmark gate") | select(.conclusion == "failure")] | length')
-          reviews=$(gh api "repos/${REPOSITORY}/pulls/${PR_NUMBER}/reviews")
+          checks=$(gh api --paginate --slurp "repos/${REPOSITORY}/commits/${PR_HEAD}/check-runs" | jq -c 'map(.check_runs // []) | add // []')
+          latest_ga_conclusion() {
+            printf '%s' "$checks" | jq -r --arg name "$1" '[.[] | select(.app.slug == "github-actions" and .name == $name)] | sort_by(.id) | last | .conclusion // empty'
+          }
+          baseline=$(printf '%s' "$checks" | jq -r '[.[] | select(.app.slug == "github-actions" and (.name | test("^Go .* \\(baseline\\)$")))] | sort_by(.id) | last | .conclusion // empty')
+          macos_arm64=$(latest_ga_conclusion "CLI macOS 15 (arm64)")
+          macos_amd64=$(latest_ga_conclusion "CLI macOS 15 (amd64)")
+          benchmark_conclusion=$(latest_ga_conclusion "CLI paired benchmark gate")
+          reviews=$(gh api --paginate --slurp "repos/${REPOSITORY}/pulls/${PR_NUMBER}/reviews" | jq -c 'add // []')
           reviewer=$(printf '%s' "$reviews" | jq -r --arg author "$PR_AUTHOR" --arg head "$PR_HEAD" '[.[] | select(.state == "APPROVED" and .user.login != $author and .commit_id == $head)] | last | .user.login // empty')
           benchmark_marker="L7-Benchmark-Regression-Accepted: $PR_HEAD"
           benchmark_acceptance=$(printf '%s' "$reviews" | jq --arg actor "$L7_ACCOUNTABLE_OWNER" --arg head "$PR_HEAD" --arg marker "$benchmark_marker" '[.[] | select(.state == "APPROVED" and .user.login == $actor and .commit_id == $head) | select(any(((.body // "") | split("\n"))[]; . == $marker or . == ($marker + "\r")))] | length')
           benchmark_current=false
-          if [ "$benchmark_success" -gt 0 ]; then
+          if [ "$benchmark_conclusion" = success ]; then
             benchmark_current=true
-          elif [ "$benchmark_failure" -gt 0 ] && [ "$benchmark_acceptance" -gt 0 ]; then
+          elif [ "$benchmark_conclusion" = failure ] && [ "$benchmark_acceptance" -gt 0 ]; then
             benchmark_current=true
             echo "accountable owner explicitly accepted the paired benchmark regression at $PR_HEAD"
           fi
@@ -182,7 +184,7 @@ jobs:
           verified_ref=
           review_ref=
           ready_ref=
-          if [ "$baseline" -gt 0 ] && [ "$macos_arm64" -gt 0 ] && [ "$macos_amd64" -gt 0 ] && [ "$benchmark_current" = true ]; then
+          if [ "$baseline" = success ] && [ "$macos_arm64" = success ] && [ "$macos_amd64" = success ] && [ "$benchmark_current" = true ]; then
             verified_ref=$PR_HEAD
           fi
           if [ "$assurance" = solo ]; then

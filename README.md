@@ -24,7 +24,7 @@ that genuinely needs you.
 [Update, inspect, roll back, remove](#update-inspect-roll-back-or-remove) ·
 [Manual verification](#manual-verification-and-installation) ·
 [See how it works](#how-level-7-works) ·
-[Explore the skills](#the-17-level-7-skills) ·
+[Explore the skills](#the-16-level-7-skills) ·
 [Read the FAQ](#frequently-asked-questions)
 
 <p align="center">
@@ -40,9 +40,14 @@ that genuinely needs you.
 
 ## v1 orchestration
 
-The v1 candidate targets macOS 13+ on Apple Silicon and Intel; formal support
-for the `v1.0.0-dev` prerelease remains `WITHHELD`. The canonical entry points
-are:
+The v1 CLI cross-compiles cleanly for macOS (`darwin/arm64`, `darwin/amd64`)
+and Linux (`linux/arm64`, `linux/amd64`) via `make cli-cross-build`. On Linux
+(or whenever the optional macOS `l7-embed` helper is absent), codebase memory
+automatically falls back to a deterministic zero-dependency local vector
+embedder (`local_lexical_vector`), and keychain gateway credentials resolve via
+Freedesktop `secret-tool` instead of macOS `security`. Formal support for the
+`v1.0.0-dev` and `v1.1.0` unsigned packages remains `WITHHELD`. The canonical
+entry points are:
 
 ```text
 l7 onboard --status|--apply
@@ -51,7 +56,6 @@ l7 route explain
 l7 sync --incremental|--rebuild|--query <text>
 l7 cyber [--active] [--export markdown|json]
 l7 cyber remediate --report <id>
-l7 headless plan|start|status|resume|cancel
 l7 crew plan|start|status|wait|watch|view|decisions|answer|attach|release|merge|resume|cancel
 l7 plugin install|update|status|rollback|uninstall
 l7 mcp
@@ -68,20 +72,11 @@ Private derived state stays Git-bound and uncommitted by default:
 
 - `.git/l7/memory` holds content-addressed graph segments and derived indexes;
 - `.git/l7/security` holds complete Cyber evidence;
-- `.git/l7/headless` holds manifests, events, checkpoints, and handoffs;
 - `.git/l7/crew` holds crew plans, task checkpoints, decisions, scout reports,
   and task worktrees;
 - `.git/l7/orchestration` holds provider snapshots and explainable routes.
 
-`l7 headless start` is intentionally consequential. It requires a finalized
-`concept.md` or feature-wave manifest with measurable acceptance criteria and
-explicit confirmation of the exact manifest digest. It may implement, test,
-independently review, and locally merge every approved Tier 1/2 wave without
-another prompt. It pauses on scope expansion, Tier 3 work, protected paths,
-secrets, destructive actions, branch divergence, or repeated no-progress, and
-always stops before push, release, or deployment.
-
-`l7 crew` runs independent tasks in parallel and is default OFF behind
+`l7 crew` runs single-task or parallel autonomous work and is default OFF behind
 `features.crew`. You talk to one liaison (`l7-crew`), which plans `ship` and
 `scout` tasks and asks for one approval of the exact plan digest. Up to four
 workers then run at once, each in its own worktree. Level 7 runs every ship
@@ -408,7 +403,7 @@ Solo assurance is the default. A repository can explicitly select team
 assurance when it has genuinely distinct owner and reviewer identities. Level 7
 never labels a self-review as independent.
 
-## The 17 Level 7 skills
+## The 16 Level 7 skills
 
 Most users start—and finish—with `l7-next`. The other skills are focused
 execution lenses that the conductor can use internally or that you can invoke
@@ -420,8 +415,7 @@ directly for a specialized job.
 | [`l7-onboard`](skills/l7-onboard/SKILL.md) | Inspecting project/provider/memory state and naming the next executable transition |
 | [`l7-sync`](skills/l7-sync/SKILL.md) | Building or querying private, Git-bound codebase memory |
 | [`l7-cyber`](skills/l7-cyber/SKILL.md) | Running a read-only security audit or explicitly isolated active confirmation |
-| [`l7-headless`](skills/l7-headless/SKILL.md) | Planning and executing durable, approved feature waves before the release boundary |
-| [`l7-crew`](skills/l7-crew/SKILL.md) | Running independent tasks in parallel through one liaison, with serialized local merges or pull requests (opt-in) |
+| [`l7-crew`](skills/l7-crew/SKILL.md) | Running single-task or parallel autonomous work through one liaison, with serialized local merges or pull requests (opt-in) |
 | [`l7-build`](skills/l7-build/SKILL.md) | Implementing one bounded feature or fix |
 | [`l7-change`](skills/l7-change/SKILL.md) | Changing a live product while preserving contracts, data, and SLOs |
 | [`l7-review`](skills/l7-review/SKILL.md) | Reviewing an existing implementation with targeted checks |
@@ -789,6 +783,13 @@ lower-assurance stable release, not a qualification PASS. Neither
 `READY_FOR_BRIEF` nor this workflow implements Phase 4
 auto-merge; its separate brief and main-breaks circuit-breaker test remain
 outstanding. The immutable `v1.0.0-dev` and frozen v0.1.1 rollback stay intact.
+
+For future Apple Developer ID-signed and notarized macOS releases alongside
+Linux `amd64`/`arm64` CLI tarballs, configure the protected `signed-release`
+GitHub Environment secrets (`APPLE_DEVELOPER_ID_CERT_P12`,
+`APPLE_DEVELOPER_ID_CERT_PASSWORD`, `APPLE_DEVELOPER_ID_IDENTITY`,
+`APPLE_NOTARY_KEY_P8`, `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`) and
+dispatch [`.github/workflows/release-signed.yml`](.github/workflows/release-signed.yml).
 
 Plugin users do not need the Go toolchain. Maintainers can verify the repository
 and build deterministic host packages with:

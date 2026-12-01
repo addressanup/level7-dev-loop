@@ -48,7 +48,9 @@ func (store Store) StartSupervisor(executable string, arguments []string, direct
 			}
 			return pid, nil
 		case <-ticker.C:
-			if store.SupervisorRunning() {
+			// Check supervisor.json first so StartSupervisor never contends on
+			// supervisor.lock while the newly spawned child is acquiring it.
+			if info, err := store.LoadSupervisor(); err == nil && info.Schema == domain.CrewSchema && info.PID == pid && store.SupervisorRunning() {
 				return pid, nil
 			}
 		case <-deadline.C:
@@ -64,9 +66,22 @@ func (store Store) StopSupervisor(wait time.Duration) (bool, error) {
 	if !store.SupervisorRunning() {
 		return false, nil
 	}
-	info, err := store.LoadSupervisor()
-	if err != nil || info.Schema != domain.CrewSchema || info.PID <= 1 {
-		return true, errors.New("a crew supervisor holds the lock but its process record is unreadable")
+	var info SupervisorInfo
+	var err error
+	recordWait := min(wait, 500*time.Millisecond)
+	recordDeadline := time.Now().Add(recordWait)
+	for {
+		info, err = store.LoadSupervisor()
+		if err == nil && info.Schema == domain.CrewSchema && info.PID > 1 {
+			break
+		}
+		if !store.SupervisorRunning() {
+			return false, nil
+		}
+		if time.Now().After(recordDeadline) {
+			return true, errors.New("a crew supervisor holds the lock but its process record is unreadable")
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	if err := processadapter.Terminate(info.PID); err != nil {
 		return true, fmt.Errorf("signal crew supervisor %d: %w", info.PID, err)
@@ -78,13 +93,16 @@ func (store Store) StopSupervisor(wait time.Duration) (bool, error) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	if stale, loadErr := store.LoadSupervisor(); loadErr == nil && stale.PID == info.PID {
+		_ = store.RemoveSupervisor()
+	}
 	return true, nil
 }
 
 // Supervise holds the supervisor lock, records this process, and runs the
 // active plan until no task can progress without the owner.
 func Supervise(ctx context.Context, store Store, engine Engine, executor Executor, now time.Time) (domain.CrewPlan, error) {
-	lock, err := store.AcquireSupervisor()
+	lock, err := store.AcquireSupervisorWait(300 * time.Millisecond)
 	if err != nil {
 		return domain.CrewPlan{}, err
 	}
@@ -100,6 +118,7 @@ func Supervise(ctx context.Context, store Store, engine Engine, executor Executo
 	if err := store.SaveSupervisor(SupervisorInfo{Schema: domain.CrewSchema, PlanID: plan.ID, PID: os.Getpid(), StartedAtUTC: now.UTC().Format(time.RFC3339)}); err != nil {
 		return plan, err
 	}
+	defer func() { _ = store.RemoveSupervisor() }()
 	return plan, engine.Run(ctx, store, plan, executor)
 }
 

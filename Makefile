@@ -153,6 +153,8 @@ cli-cross-build: install
 	@mkdir -p "$(PROJECT_ROOT)/build/bin"
 	@GOOS=darwin GOARCH=arm64 GOARM64=v8.0 "$(GO)" build -mod=readonly -trimpath -buildvcs=false -ldflags='$(CLI_LDFLAGS)' -o "$(PROJECT_ROOT)/build/bin/l7-darwin-arm64" $(CLI_PACKAGE)
 	@GOOS=darwin GOARCH=amd64 GOAMD64=v1 "$(GO)" build -mod=readonly -trimpath -buildvcs=false -ldflags='$(CLI_LDFLAGS)' -o "$(PROJECT_ROOT)/build/bin/l7-darwin-amd64" $(CLI_PACKAGE)
+	@GOOS=linux GOARCH=arm64 GOARM64=v8.0 "$(GO)" build -mod=readonly -trimpath -buildvcs=false -ldflags='$(CLI_LDFLAGS)' -o "$(PROJECT_ROOT)/build/bin/l7-linux-arm64" $(CLI_PACKAGE)
+	@GOOS=linux GOARCH=amd64 GOAMD64=v1 "$(GO)" build -mod=readonly -trimpath -buildvcs=false -ldflags='$(CLI_LDFLAGS)' -o "$(PROJECT_ROOT)/build/bin/l7-linux-amd64" $(CLI_PACKAGE)
 
 v1-inputs: install
 	@mkdir -p "$(PROJECT_ROOT)/build/v1-inputs/darwin-arm64" "$(PROJECT_ROOT)/build/v1-inputs/darwin-amd64"
@@ -262,7 +264,7 @@ l7-import-closure-check: toolchain-check
 	 domain_allowed='strings'; \
 	 app_allowed='context $(CORE_MODULE_PATH)/internal/l7/domain strings unicode/utf8'; \
 	 presentation_allowed='bytes encoding/json fmt $(CORE_MODULE_PATH)/internal/l7/domain strconv'; \
-	 for target in '$(HOST_GOOS)/$(HOST_GOARCH)' 'darwin/arm64' 'darwin/amd64'; do \
+	 for target in '$(HOST_GOOS)/$(HOST_GOARCH)' 'darwin/arm64' 'darwin/amd64' 'linux/arm64' 'linux/amd64'; do \
 	   goos=$${target%/*}; \
 	   goarch=$${target#*/}; \
 	   domain_imports=$$(GOOS="$$goos" GOARCH="$$goarch" GOARM64=v8.0 GOAMD64=v1 "$(GO)" list -mod=readonly -f '{{join .Imports " "}}' ./internal/l7/domain); \
@@ -280,7 +282,7 @@ l7-import-closure-check: toolchain-check
 	   printf 'l7-import-closure-check: accepted indirect filesystem probe\n' >&2; \
 	   exit 1; \
 	 fi; \
-	 printf 'l7-import-closure-check: PASS (3 package closures; host plus darwin/arm64 and darwin/amd64; 2 negative probes)\n'
+	 printf 'l7-import-closure-check: PASS (3 package closures; host plus darwin/linux arm64 and amd64; 2 negative probes)\n'
 
 import-check: toolchain-check l7-import-closure-check
 	@./scripts/harness/check-import-boundaries.sh "$(GO)"

@@ -103,6 +103,18 @@ func crewMerge(ctx context.Context, location domain.RepositoryLocation, configur
 	if err != nil {
 		return orchestrationEnvelope{}, err
 	}
+	if outcome.Kind == crew.OutcomeDelivered {
+		recorded, err := store.Update(plan, checkpoint.TaskID, time.Now(), func(next *domain.CrewCheckpoint) error {
+			if !next.State.Terminal() {
+				next.State, next.Message, next.Next = domain.CrewPROpen, outcome.Message, "wait for the merge queue to finish or inspect the pull request"
+			}
+			return nil
+		})
+		if err != nil {
+			return orchestrationEnvelope{}, fmt.Errorf("pull request queued, but the task state was not recorded: %w", err)
+		}
+		return passEnvelope("crew merge", "L7-CREW-000", "queued", outcome.Message, "wait for the merge queue to finish or inspect the pull request", recorded), nil
+	}
 	recorded, err := store.Update(plan, checkpoint.TaskID, time.Now(), func(next *domain.CrewCheckpoint) error {
 		if !next.State.Terminal() {
 			next.State, next.Message, next.Next = domain.CrewDone, outcome.Message, "pull "+plan.TargetBranch+" to get the change"

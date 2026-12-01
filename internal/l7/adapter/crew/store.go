@@ -453,15 +453,33 @@ func (store Store) AcquireSupervisor() (*localfile.Lock, error) {
 	}
 	lock, err := localfile.AcquireLock(filepath.Join(store.root, "supervisor.lock"))
 	if err != nil {
-		return nil, errors.New("a crew supervisor is already running for this repository")
+		return nil, ErrSupervisorRunning
 	}
 	return lock, nil
 }
 
-// SupervisorRunning reports whether another process holds the supervisor
-// lock. The kernel releases the lock when that process exits.
+// AcquireSupervisorWait retries transient contention (such as a concurrent
+// read-only status probe) up to wait before reporting ErrSupervisorRunning.
+func (store Store) AcquireSupervisorWait(wait time.Duration) (*localfile.Lock, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		lock, err := store.AcquireSupervisor()
+		if err == nil || !errors.Is(err, ErrSupervisorRunning) || time.Now().After(deadline) {
+			return lock, err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// SupervisorRunning reports whether another process holds the exclusive
+// supervisor lock. Probing with a shared lock prevents concurrent status checks
+// from falsely blocking each other.
 func (store Store) SupervisorRunning() bool {
-	lock, err := store.AcquireSupervisor()
+	lockPath := filepath.Join(store.root, "supervisor.lock")
+	if _, err := os.Lstat(lockPath); errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	lock, err := localfile.AcquireSharedLock(lockPath)
 	if err != nil {
 		return true
 	}
@@ -472,6 +490,16 @@ func (store Store) SupervisorRunning() bool {
 func (store Store) SaveSupervisor(info SupervisorInfo) error {
 	return store.withStateLock(func() error {
 		return store.write(filepath.Join(store.root, "supervisor.json"), info, true)
+	})
+}
+
+func (store Store) RemoveSupervisor() error {
+	return store.withStateLock(func() error {
+		err := os.Remove(filepath.Join(store.root, "supervisor.json"))
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
 	})
 }
 

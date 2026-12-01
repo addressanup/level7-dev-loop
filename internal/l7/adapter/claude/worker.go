@@ -1,3 +1,4 @@
+// Package claude runs bounded Claude Code CLI sessions for the v1 orchestrator.
 package claude
 
 import (
@@ -11,6 +12,8 @@ import (
 	processadapter "github.com/addressanup/level7-dev-loop/internal/l7/adapter/process"
 	"github.com/addressanup/level7-dev-loop/internal/l7/domain"
 )
+
+const terminalSchema = `{"type":"object","additionalProperties":false,"required":["schema","outcome","summary","findings"],"properties":{"schema":{"const":1},"outcome":{"enum":["complete","blocked"]},"summary":{"type":"string"},"findings":{"type":"array","items":{"type":"string"}},"decision":{"enum":["GO","NO_GO"]}}}`
 
 // SessionAssignment is the version-independent Claude Code execution contract
 // used by the v1 orchestrator. Candidate flags and models are verified during
@@ -43,7 +46,7 @@ func RunSession(ctx context.Context, assignment SessionAssignment) (SessionResul
 	}
 	arguments := sessionArguments(assignment)
 	result, runErr := (processadapter.Runner{}).Run(ctx, processadapter.Request{
-		Executable: executable.Path, Arguments: arguments, Directory: assignment.Root,
+		Executable: executable.Path, Arguments: arguments, Input: []byte(assignment.Prompt), Directory: assignment.Root,
 		Environment: processadapter.MinimalEnvironment(), MaxOutputBytes: 64 << 20, Timeout: 24 * time.Hour,
 	})
 	rawCombined := string(append(append([]byte{}, result.Stdout...), result.Stderr...))
@@ -85,6 +88,7 @@ func sessionArguments(assignment SessionAssignment) []string {
 	}
 	arguments := []string{
 		"--safe-mode", "--disable-slash-commands", "--print",
+		"--input-format", "text",
 		"--model", assignment.Model, "--effort", string(assignment.Effort),
 		"--permission-mode", permission, "--tools", tools,
 		"--disallowedTools", "Bash,WebFetch,WebSearch,NotebookEdit,Task,Skill,Agent,Chrome",
@@ -94,7 +98,7 @@ func sessionArguments(assignment SessionAssignment) []string {
 	if assignment.SessionID != "" {
 		arguments = append(arguments, "--resume", assignment.SessionID)
 	}
-	return append(arguments, assignment.Prompt)
+	return arguments
 }
 
 func reportedQuotaReset(value string, now time.Time) string {

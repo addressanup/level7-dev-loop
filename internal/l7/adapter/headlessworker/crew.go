@@ -31,8 +31,9 @@ const (
 	stageReviewed    = "reviewed"
 	stageMerged      = "merged"
 
-	maxFeedbackBytes = 12 << 10
-	maxWorkerSteps   = 32
+	maxFeedbackBytes   = 12 << 10
+	maxReviewDiffBytes = 24 << 10
+	maxWorkerSteps     = 32
 )
 
 type providerFunc func(ctx context.Context, root string, route domain.RouteDecision, prompt, session string, reviewer bool, scope []string, commands [][]string) (providerResult, error)
@@ -63,6 +64,7 @@ type crewProgress struct {
 	ImplementationFailures int                  `json:"implementation_failures"`
 	Contributors           []string             `json:"contributors,omitempty"`
 	RepairRounds           int                  `json:"repair_rounds"`
+	ReviewRepairRounds     int                  `json:"review_repair_rounds,omitempty"`
 	Feedback               string               `json:"feedback"`
 	CandidateCommit        string               `json:"candidate_commit"`
 	ReviewRoute            domain.RouteDecision `json:"review_route"`
@@ -326,7 +328,7 @@ func (executor CrewExecutor) ownerEdits(ctx context.Context, plan domain.CrewPla
 	if committed {
 		progress.CandidateCommit, progress.ReviewedCommit = pending.Head, ""
 	}
-	progress.RepairRounds = 0
+	progress.RepairRounds, progress.ReviewRepairRounds = 0, 0
 	if verifyErr == nil && allPassed(checks) {
 		progress.Feedback, progress.Stage = "", stageCommitted
 		if len(pending.Paths) != 0 {
@@ -396,7 +398,8 @@ func (executor CrewExecutor) review(ctx context.Context, plan domain.CrewPlan, t
 		route.DecisionUTC = time.Now().UTC().Format(time.RFC3339)
 		progress.ReviewRoute = route
 	}
-	result, runErr := executor.provider(ctx, progress.Worktree, route, crewReviewPrompt(task, progress.BaseCommit, progress.CandidateCommit), progress.ReviewSession, true, task.AllowedPaths, task.Verification)
+	diff := executor.reviewDiff(ctx, progress.Worktree, progress.BaseCommit, progress.CandidateCommit)
+	result, runErr := executor.provider(ctx, progress.Worktree, route, crewReviewPromptWithDiff(task, progress.BaseCommit, progress.CandidateCommit, diff), progress.ReviewSession, true, task.AllowedPaths, task.Verification)
 	if result.SessionID != "" {
 		progress.ReviewSession = result.SessionID
 	}
@@ -418,7 +421,7 @@ func (executor CrewExecutor) review(ctx context.Context, plan domain.CrewPlan, t
 		if err != nil {
 			return failed("patch", err.Error()), true
 		}
-		progress.ReviewedCommit, progress.ReviewedPatch, progress.Stage = progress.CandidateCommit, patch, stageReviewed
+		progress.ReviewedCommit, progress.ReviewedPatch, progress.Stage, progress.ReviewRepairRounds = progress.CandidateCommit, patch, stageReviewed, 0
 		if err := executor.saveCrewProgress(plan, progress); err != nil {
 			return failed("worker-checkpoint", err.Error()), true
 		}
@@ -426,15 +429,16 @@ func (executor CrewExecutor) review(ctx context.Context, plan domain.CrewPlan, t
 	}
 	progress.Stage = stageRepairing
 	progress.Feedback = "The independent reviewer returned NO_GO:\n" + bounded(result.Summary, 4096)
-	if progress.RepairRounds < plan.RepairRounds {
-		progress.RepairRounds++
+	if progress.ReviewRepairRounds < plan.RepairRounds {
+		progress.ReviewRepairRounds++
+		progress.RepairRounds = 0
 		if err := executor.saveCrewProgress(plan, progress); err != nil {
 			return failed("worker-checkpoint", err.Error()), true
 		}
 		return crew.Outcome{}, false
 	}
 	progress.ReviewFailures++
-	progress.RepairRounds = 0
+	progress.RepairRounds, progress.ReviewRepairRounds = 0, 0
 	_ = executor.saveCrewProgress(plan, progress)
 	return failed("review:no-go", "independent review returned NO_GO: "+bounded(result.Summary, 512)), true
 }
@@ -481,7 +485,7 @@ func (executor CrewExecutor) Integrate(ctx context.Context, plan domain.CrewPlan
 			return decision(domain.CrewDecisionBlocked, problem), nil
 		}
 		if verifyErr != nil || !allPassed(checks) {
-			progress.Stage, progress.RepairRounds, progress.ReviewedCommit = stageRepairing, 0, ""
+			progress.Stage, progress.RepairRounds, progress.ReviewRepairRounds, progress.ReviewedCommit = stageRepairing, 0, 0, ""
 			progress.Feedback = "After rebasing onto the latest target, verification failed.\n" + verificationFeedback(checks, task.Verification, tail, verifyErr)
 			if err := executor.saveCrewProgress(plan, &progress); err != nil {
 				return failed("worker-checkpoint", err.Error()), nil
@@ -667,7 +671,9 @@ func (executor CrewExecutor) rebase(ctx context.Context, worktree, target string
 	// A crash during an earlier rebase leaves it in progress; abort it so the
 	// branch returns to the reviewed candidate before rebasing again.
 	_, _ = executor.gitResult(ctx, worktree, environment, "rebase", "--abort")
-	result, err := executor.gitResult(ctx, worktree, environment, "-c", "core.fsmonitor=false", "rebase", "--no-autostash", target)
+	rebaseArgs := append([]string{"-c", "core.fsmonitor=false"}, executor.git.ResolveCommitIdentity(ctx, worktree)...)
+	rebaseArgs = append(rebaseArgs, "rebase", "--no-autostash", target)
+	result, err := executor.gitResult(ctx, worktree, environment, rebaseArgs...)
 	if err != nil {
 		return "", nil, err
 	}
@@ -751,7 +757,7 @@ func (executor CrewExecutor) loadCrewProgress(plan domain.CrewPlan, task domain.
 		return crewProgress{}, fmt.Errorf("decode crew worker checkpoint: %w", err)
 	}
 	if progress.Schema != domain.CrewSchema || progress.PlanDigest != plan.Digest || progress.TaskID != task.ID || progress.Attempt != attempt ||
-		progress.ImplementationFailures < 0 || progress.ReviewFailures < 0 || progress.RepairRounds < 0 {
+		progress.ImplementationFailures < 0 || progress.ReviewFailures < 0 || progress.RepairRounds < 0 || progress.ReviewRepairRounds < 0 {
 		return crewProgress{}, errors.New("crew worker checkpoint is invalid or belongs to another plan")
 	}
 	return progress, nil
@@ -778,10 +784,13 @@ func (executor CrewExecutor) crewProgressPath(taskID string, attempt int) (strin
 // CrewScopeProtected returns the first scope pattern that may cover a path a
 // Tier 2 crew may never change: Git metadata, workflows, Level 7 policy, or
 // agent instructions. Credential and .env files are also refused at runtime.
+// Matching is case-insensitive so case-insensitive filesystems (macOS APFS)
+// cannot bypass control paths with alternate casing.
 func CrewScopeProtected(patterns []string) (string, bool) {
-	protectedScopes := []string{".git/**", ".github/workflows/**", ".l7/**", "AGENTS.md", "CLAUDE.md"}
+	protectedScopes := []string{".git/**", ".github/workflows/**", ".l7/**", "agents.md", "claude.md"}
 	for _, pattern := range patterns {
-		if protected(pattern) || domain.CrewPathScopesMayOverlap([]string{pattern}, protectedScopes) {
+		normalized := strings.ToLower(filepath.ToSlash(pattern))
+		if protected(pattern) || domain.CrewPathScopesMayOverlap([]string{normalized}, protectedScopes) {
 			return pattern, true
 		}
 	}
@@ -876,11 +885,37 @@ func crewRepairPrompt(task domain.CrewTask, feedback string) string {
 		"\n\nFinish with the required structured result summarizing what you changed and why."
 }
 
+func (executor CrewExecutor) reviewDiff(ctx context.Context, worktree, base, candidate string) string {
+	if worktree == "" || base == "" || candidate == "" {
+		return ""
+	}
+	result, err := executor.gitResult(ctx, worktree, processadapter.MinimalEnvironment(), "diff", "--no-ext-diff", "--no-textconv", base, candidate, "--")
+	if err != nil || result.ExitCode != 0 {
+		return ""
+	}
+	diff := strings.TrimSpace(strings.ToValidUTF8(string(result.Stdout), ""))
+	if diff == "" {
+		return ""
+	}
+	if len(diff) > maxReviewDiffBytes {
+		return bounded(diff, maxReviewDiffBytes) + "\n... (diff truncated; inspect specific files with read tools)"
+	}
+	return diff
+}
+
 func crewReviewPrompt(task domain.CrewTask, base, candidate string) string {
 	return fmt.Sprintf("Independently and read-only review this Level 7 crew task at candidate %s against base %s; inspect `git diff %s %s`.\n\n%s\n"+
 		"Check that the change meets every acceptance criterion, handles edge cases and error paths, stays within the allowed paths, keeps or strengthens tests, and adds no security, data-loss, or compatibility risk. "+
 		"Do not modify files or Git state. Return GO only when the task is complete and safe; otherwise return NO_GO and put concrete, actionable findings in the summary.",
 		candidate, base, base, candidate, crewTaskBrief(task))
+}
+
+func crewReviewPromptWithDiff(task domain.CrewTask, base, candidate, diff string) string {
+	prompt := crewReviewPrompt(task, base, candidate)
+	if strings.TrimSpace(diff) == "" {
+		return prompt
+	}
+	return prompt + "\n\nCommitted diff (" + short(base) + ".." + short(candidate) + "):\n```diff\n" + diff + "\n```"
 }
 
 func crewScoutPrompt(task domain.CrewTask) string {

@@ -39,13 +39,13 @@ Prefer local MCP `l7_v1_crew`; fall back to the plugin-relative
 
 ## Supervise
 
-- Call `wait` with the last `token`, keeping the timeout below the host's
-  command limit. It returns `attention`, `idle`, or `timeout` without model
-  calls.
+- Call `wait` with `since` set to the last returned token (`--since` on CLI),
+  keeping the timeout below the host's command limit. It returns `attention`,
+  `idle`, or `timeout` without model calls.
 - After each return, give a short digest of what changed: task, state,
   verification, merge result, and report path. Skip unchanged tasks.
-- On `timeout`, wait again with the new token. On `idle` with queued or
-  paused tasks, run `resume`.
+- On `timeout`, wait again passing the new token as `since`. On `idle` with
+  queued or paused tasks, run `resume`.
 
 ## Watch and take over
 
