@@ -81,8 +81,12 @@ func TestPullRequestLifecycleThroughGh(t *testing.T) {
 	client, root := fakeClient(t)
 	head, branch := strings.Repeat("a", 40), "l7/tasks/crew-0123456789ab-t01-a0"
 	updateState(t, root, func(state *forgetest.State) { state.Heads[branch] = head })
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg"))
 	if err := client.Authenticated(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if state, err := forgetest.Load(root); err != nil || len(state.Calls) == 0 || strings.Join(state.Calls[0], " ") != "auth status --hostname github.com" {
+		t.Fatalf("auth call = %+v err=%v", state.Calls, err)
 	}
 	created, err := client.Create(context.Background(), "main", branch, "feat(crew): Fix login", "## Handoff\n\nverified")
 	if err != nil || created.Number != 1 || created.State != "OPEN" || created.Head != head || created.Base != "main" || !PullURLValid(created.URL) {

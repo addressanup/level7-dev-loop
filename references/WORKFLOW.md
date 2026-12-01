@@ -69,9 +69,12 @@ tasks, obtains one owner approval bound to the plan digest, and supervises:
 
 - At most `crew.max_workers` tasks run at once (default 3, range 1–4). Ship
   tasks whose paths may overlap never run at the same time.
-- Each task has its own worktree under `.git/l7/crew/worktrees/`. Workers have
-  no shell; Level 7 runs the exact `Verify:` argv and returns failure output to
-  the same session up to `crew.repair_rounds` times (default 2).
+- Each task has its own worktree under `.git/l7/crew/worktrees/`. Level 7
+  runs the exact `Verify:` argv after each worker turn and returns failure
+  output to the same session up to `crew.repair_rounds` times (default 2).
+  (Claude CLI workers run without `Bash`; Codex workers run in Codex's
+  `workspace-write` / `read-only` sandbox without network; Gateway workers run
+  through Level 7's allowlisted tool broker.)
 - A ship candidate merges only after a GO from a reviewer model other than
   every model that implemented the task (Tier 2 allows another model from the
   same provider).

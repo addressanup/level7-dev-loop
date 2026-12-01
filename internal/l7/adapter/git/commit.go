@@ -8,9 +8,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	processadapter "github.com/addressanup/level7-dev-loop/internal/l7/adapter/process"
 	"github.com/addressanup/level7-dev-loop/internal/l7/domain"
@@ -121,20 +123,31 @@ func (adapter Adapter) Commit(ctx context.Context, request domain.CommitRequest)
 		diagnostic := strings.TrimSpace(string(append(result.Stdout, result.Stderr...)))
 		return domain.RepositoryLocation{}, fmt.Errorf("controlled Git staging failed with exit %d: %s", result.ExitCode, boundedDiagnostic(diagnostic))
 	}
+	unstage := func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = runGitEffect(cleanupCtx, adapter.binary, request, environment, []string{"-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-C", request.Root, "reset", "--quiet", "HEAD", "--"}, nil)
+	}
 	stagedOutput, err := limited.run(ctx, request.Root, "diff", "--cached", "--name-only", "-z", "--no-renames", "--diff-filter=ACDMRTUXB", "--")
 	if err != nil {
+		unstage()
 		return domain.RepositoryLocation{}, errors.New("cannot verify the controlled Git index")
 	}
 	staged, err := parseNULPaths(stagedOutput, request.MaxPaths)
 	if err != nil || !samePathSet(staged, request.Paths) {
+		unstage()
 		return domain.RepositoryLocation{}, errors.New("controlled Git index contains an unexpected path; recovery is required")
 	}
-	commitArguments := []string{"-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-C", request.Root, "commit", "--quiet", "-m", request.Message}
+	commitArguments := []string{"-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"}
+	commitArguments = append(commitArguments, adapter.ResolveCommitIdentity(ctx, request.Root)...)
+	commitArguments = append(commitArguments, "-C", request.Root, "commit", "--quiet", "-m", request.Message)
 	result, runErr = runGitEffect(ctx, adapter.binary, request, environment, commitArguments, nil)
 	if runErr != nil {
+		unstage()
 		return domain.RepositoryLocation{}, fmt.Errorf("controlled Git commit did not complete: %w", runErr)
 	}
 	if result.ExitCode != 0 {
+		unstage()
 		diagnostic := strings.TrimSpace(string(append(result.Stdout, result.Stderr...)))
 		return domain.RepositoryLocation{}, fmt.Errorf("controlled Git commit failed with exit %d: %s", result.ExitCode, boundedDiagnostic(diagnostic))
 	}
@@ -170,6 +183,37 @@ func runGitEffect(ctx context.Context, binary string, request domain.CommitReque
 		Environment: environment, MaxOutputBytes: request.MaxOutputBytes,
 		Timeout: time.Duration(request.MaxCommandSeconds) * time.Second,
 	})
+}
+
+// ResolveCommitIdentity reads user.name and user.email from the repository's
+// effective Git configuration (including the user's global ~/.gitconfig or
+// XDG_CONFIG_HOME/git/config) and returns -c overrides so isolated commit and
+// rebase commands keep GIT_CONFIG_GLOBAL=/dev/null without losing identity.
+func (adapter Adapter) ResolveCommitIdentity(ctx context.Context, root string) []string {
+	environment := processadapter.MinimalEnvironment()
+	if globalConfig := os.Getenv("GIT_CONFIG_GLOBAL"); globalConfig != "" && !strings.ContainsAny(globalConfig, "\x00\r\n") {
+		environment = append(environment, "GIT_CONFIG_GLOBAL="+globalConfig)
+	}
+	overrides := []string{}
+	for _, key := range []string{"user.name", "user.email"} {
+		result, err := (processadapter.Runner{}).Run(ctx, processadapter.Request{
+			Executable:     adapter.binary,
+			Arguments:      []string{"-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-C", root, "config", "--get", key},
+			Directory:      root,
+			Environment:    environment,
+			MaxOutputBytes: 64 << 10,
+			Timeout:        10 * time.Second,
+		})
+		if err != nil || result.ExitCode != 0 {
+			continue
+		}
+		value := strings.TrimSpace(string(result.Stdout))
+		if value == "" || len(value) > 256 || !utf8.ValidString(value) || strings.ContainsAny(value, "\x00\r\n") {
+			continue
+		}
+		overrides = append(overrides, "-c", key+"="+value)
+	}
+	return overrides
 }
 
 func validateCommitRequest(request domain.CommitRequest) error {

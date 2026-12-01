@@ -19,13 +19,18 @@ Before any repository change, confirm the product foundation that
 `l7-greenfield` defines: requirements, feature backlog, architecture,
 technology selection, harness, and orchestration plan.
 
-1. Assess the six steps in order against the `l7-greenfield` completion
-   criteria, using `docs/foundation/README.md` and current repository evidence.
-   A status label is never evidence by itself.
-2. If every step is complete, continue with the conductor loop.
+1. Read the machine-verified `foundation` verdict returned by
+   `l7_v1_onboard(action: "status")` / `l7 onboard --status --json`, which
+   parses `docs/foundation/README.md` and verifies on disk that every cited
+   evidence file exists (`gate: "open" | "hold"`, `first_incomplete`, and
+   per-step `verified` / `missing_files`). A status label is never evidence by
+   itself; verify substantive criteria against `l7-greenfield` when cited files
+   changed after the recorded commit.
+2. If `foundation.gate == "open"` and every step holds against current evidence,
+   continue with the conductor loop.
 3. Otherwise, hold the objective: make no other repository change of any tier,
    including routine fixes. Report each step's status with its evidence or
-   gaps, name the first incomplete step, and apply `l7-greenfield` from that
+   gaps, name `foundation.first_incomplete`, and apply `l7-greenfield` from that
    step without redoing complete steps or skipping ahead.
 4. Resume the held objective only after all six steps are complete.
 

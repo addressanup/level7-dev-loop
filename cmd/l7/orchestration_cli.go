@@ -16,8 +16,6 @@ import (
 	"github.com/addressanup/level7-dev-loop/internal/l7/adapter/discovery"
 	"github.com/addressanup/level7-dev-loop/internal/l7/adapter/gateway"
 	gitadapter "github.com/addressanup/level7-dev-loop/internal/l7/adapter/git"
-	"github.com/addressanup/level7-dev-loop/internal/l7/adapter/headless"
-	"github.com/addressanup/level7-dev-loop/internal/l7/adapter/headlessworker"
 	"github.com/addressanup/level7-dev-loop/internal/l7/adapter/localfile"
 	"github.com/addressanup/level7-dev-loop/internal/l7/adapter/memory"
 	"github.com/addressanup/level7-dev-loop/internal/l7/adapter/orchestrationconfig"
@@ -130,7 +128,7 @@ func executeOrchestration(ctx context.Context, command string, arguments []strin
 	case "cyber":
 		return cyberCommand(ctx, location, arguments)
 	case "headless":
-		return headlessCommand(ctx, location, arguments)
+		return orchestrationEnvelope{}, errors.New("l7 headless has been consolidated into l7 crew; run l7 crew plan and l7 crew start")
 	case "crew":
 		return crewCommand(ctx, location, arguments)
 	default:
@@ -164,6 +162,7 @@ func onboardCommand(ctx context.Context, location domain.RepositoryLocation, arg
 	providers := discovery.New().Discover(ctx, configuration)
 	_, providerState, _ := state.LoadProviderSnapshots(location.CommonDir)
 	_, memoryErr := memory.LoadGraph(location.CommonDir)
+	foundation := assessFoundation(location.Root)
 	next := "run l7 onboard --apply"
 	stateName := "inspection-complete"
 	if configured && configuration.Features.Orchestration {
@@ -172,9 +171,13 @@ func onboardCommand(ctx context.Context, location domain.RepositoryLocation, arg
 			next = "run l7 sync --incremental"
 		}
 	}
+	if foundation.Present && !foundation.Complete {
+		next = "complete foundation step " + foundation.FirstIncomplete + " via l7-greenfield before repository changes"
+	}
 	data := map[string]any{
 		"repository": location, "configured": configured, "configuration": configuration,
 		"providers": providers, "provider_snapshot": providerState, "memory_available": memoryErr == nil,
+		"foundation":  foundation,
 		"transitions": []string{"onboard", "providers probe", "sync", "brief", "implement", "verify", "independent review", "local merge", "release", "deploy"},
 	}
 	return passEnvelope("onboard", "L7-ONBOARD-000", stateName, "read-only project and host inspection completed", next, data), nil
@@ -223,16 +226,32 @@ func routeCommand(location domain.RepositoryLocation, arguments []string) (orche
 	seen := map[string]bool{}
 	for index := 1; index < len(arguments); index++ {
 		flag := arguments[index]
-		if flag == "--tools" || flag == "--edit" || flag == "--resume" || flag == "--review" {
+		if flag == "--tools" || flag == "--no-tools" || flag == "--edit" || flag == "--no-edit" || flag == "--resume" || flag == "--review" {
 			if seen[flag] {
 				return orchestrationEnvelope{}, fmt.Errorf("duplicate %s", flag)
 			}
 			seen[flag] = true
 			switch flag {
 			case "--tools":
+				if seen["--no-tools"] {
+					return orchestrationEnvelope{}, errors.New("conflicting --tools and --no-tools")
+				}
 				task.NeedsTools = true
+			case "--no-tools":
+				if seen["--tools"] {
+					return orchestrationEnvelope{}, errors.New("conflicting --tools and --no-tools")
+				}
+				task.NeedsTools = false
 			case "--edit":
+				if seen["--no-edit"] {
+					return orchestrationEnvelope{}, errors.New("conflicting --edit and --no-edit")
+				}
 				task.NeedsEditing = true
+			case "--no-edit":
+				if seen["--edit"] {
+					return orchestrationEnvelope{}, errors.New("conflicting --edit and --no-edit")
+				}
+				task.NeedsEditing = false
 			case "--resume":
 				task.NeedsResume = true
 			case "--review":
@@ -240,10 +259,13 @@ func routeCommand(location domain.RepositoryLocation, arguments []string) (orche
 			}
 			continue
 		}
-		if index+1 >= len(arguments) || seen[flag] {
+		repeatable := flag == "--language" || flag == "--work-kind"
+		if index+1 >= len(arguments) || (!repeatable && seen[flag]) {
 			return orchestrationEnvelope{}, fmt.Errorf("route option %s is missing or duplicated", flag)
 		}
-		seen[flag] = true
+		if !repeatable {
+			seen[flag] = true
+		}
 		value := arguments[index+1]
 		index++
 		switch flag {
@@ -313,7 +335,7 @@ func syncCommand(ctx context.Context, location domain.RepositoryLocation, argume
 	if !configuration.Features.Sync {
 		return orchestrationEnvelope{}, errors.New("Sync is default OFF; enable it with l7 onboard --apply")
 	}
-	adapter := memory.New(memory.NewAppleEmbedder())
+	adapter := memory.New(memory.DefaultEmbedder())
 	if arguments[0] == "--query" {
 		if len(arguments) != 2 {
 			return orchestrationEnvelope{}, errors.New("sync --query requires one bounded query")
@@ -327,7 +349,7 @@ func syncCommand(ctx context.Context, location domain.RepositoryLocation, argume
 	if len(arguments) != 1 || (arguments[0] != "--incremental" && arguments[0] != "--rebuild") {
 		return orchestrationEnvelope{}, errors.New("sync requires exactly --incremental or --rebuild")
 	}
-	graph, syncErr := adapter.Sync(ctx, location.Root, location.CommonDir, configuration.Memory)
+	graph, syncErr := adapter.SyncWithOptions(ctx, location.Root, location.CommonDir, configuration.Memory, memory.SyncOptions{Rebuild: arguments[0] == "--rebuild"})
 	if syncErr != nil {
 		return orchestrationEnvelope{}, syncErr
 	}
@@ -399,153 +421,6 @@ func cyberCommand(ctx context.Context, location domain.RepositoryLocation, argum
 	return passEnvelope("cyber", "L7-CYBER-000", report.Mode, "Cyber audit completed without remediation mutation", report.Next, data), nil
 }
 
-func headlessCommand(ctx context.Context, location domain.RepositoryLocation, arguments []string) (orchestrationEnvelope, error) {
-	if len(arguments) == 0 {
-		return orchestrationEnvelope{}, errors.New("headless requires plan, start, status, resume, or cancel")
-	}
-	configuration, err := requireOrchestration(location.Root)
-	if err != nil {
-		return orchestrationEnvelope{}, err
-	}
-	switch arguments[0] {
-	case "status":
-		if len(arguments) != 1 {
-			return orchestrationEnvelope{}, errors.New("headless status accepts no options")
-		}
-		checkpoint, loadErr := headless.LoadCheckpoint(location.CommonDir)
-		if loadErr != nil {
-			return orchestrationEnvelope{}, loadErr
-		}
-		return passEnvelope("headless status", "L7-HEADLESS-000", checkpoint.State, "durable Headless checkpoint loaded", checkpoint.Next, checkpoint), nil
-	case "cancel":
-		if len(arguments) != 1 {
-			return orchestrationEnvelope{}, errors.New("headless cancel accepts no options")
-		}
-		checkpoint, cancelErr := headless.Cancel(location.CommonDir, time.Now())
-		if cancelErr != nil {
-			return orchestrationEnvelope{}, cancelErr
-		}
-		return passEnvelope("headless cancel", "L7-HEADLESS-000", checkpoint.State, "Headless run cancelled; evidence retained", checkpoint.Next, checkpoint), nil
-	case "plan":
-		return headlessPlan(location, configuration, arguments[1:])
-	case "start":
-		return headlessStart(ctx, location, configuration, arguments[1:])
-	case "resume":
-		if len(arguments) != 1 {
-			return orchestrationEnvelope{}, errors.New("headless resume accepts no options")
-		}
-		if !configuration.Features.Headless {
-			return orchestrationEnvelope{}, errors.New("Headless is default OFF; enable it explicitly in .l7/orchestration.json")
-		}
-		executor, executorErr := headlessworker.New(location.Root, location.CommonDir, configuration)
-		if executorErr != nil {
-			return orchestrationEnvelope{}, executorErr
-		}
-		checkpoint, resumeErr := headless.NewEngine().Resume(ctx, location.CommonDir, executor)
-		if resumeErr != nil {
-			return orchestrationEnvelope{}, resumeErr
-		}
-		return passEnvelope("headless resume", "L7-HEADLESS-000", checkpoint.State, "Headless run resumed from durable state", checkpoint.Next, checkpoint), nil
-	default:
-		return orchestrationEnvelope{}, errors.New("headless requires plan, start, status, resume, or cancel")
-	}
-}
-
-func headlessPlan(location domain.RepositoryLocation, configuration orchestrationconfig.File, arguments []string) (orchestrationEnvelope, error) {
-	request := headless.PlanRequest{BaseCommit: location.Head, ProviderPolicy: "balanced", NetworkPolicy: "gateway-only", LocalMerge: configuration.Headless.LocalMerge}
-	for index := 0; index < len(arguments); index++ {
-		flag := arguments[index]
-		if flag == "--local-merge" {
-			request.LocalMerge = true
-			continue
-		}
-		if index+1 >= len(arguments) {
-			return orchestrationEnvelope{}, fmt.Errorf("Headless option %s is missing its value", flag)
-		}
-		value := arguments[index+1]
-		index++
-		switch flag {
-		case "--objective":
-			request.ObjectivePath = value
-		case "--target":
-			request.TargetBranch = value
-		case "--allow-path":
-			request.AllowedPaths = append(request.AllowedPaths, value)
-		case "--command-json":
-			var argv []string
-			if json.Unmarshal([]byte(value), &argv) != nil {
-				return orchestrationEnvelope{}, errors.New("--command-json must be one JSON argv array")
-			}
-			request.AllowedCommands = append(request.AllowedCommands, argv)
-		default:
-			return orchestrationEnvelope{}, fmt.Errorf("unknown Headless plan option %s", flag)
-		}
-	}
-	if request.ObjectivePath == "" {
-		return orchestrationEnvelope{}, errors.New("Headless plan requires --objective <concept.md|feature-manifest>")
-	}
-	objectivePath := request.ObjectivePath
-	if !filepath.IsAbs(objectivePath) {
-		objectivePath = filepath.Join(location.Root, filepath.FromSlash(objectivePath))
-	}
-	data, err := localfile.Read(objectivePath, 1<<20)
-	if err != nil {
-		return orchestrationEnvelope{}, err
-	}
-	request.Objective = data
-	manifest, err := headless.NewPlanner().Plan(request)
-	if err != nil {
-		return orchestrationEnvelope{}, err
-	}
-	if err := headless.SaveManifest(location.CommonDir, manifest); err != nil {
-		return orchestrationEnvelope{}, err
-	}
-	warning := "WARNING: approval starts an autonomous multi-session loop through all approved Tier 1/2 waves and local merges; it stops before push, release, or deployment"
-	return passEnvelope("headless plan", "L7-HEADLESS-000", "planned", warning, "run l7 headless start --run "+manifest.ID+" --digest "+manifest.Digest+" --owner <name> --role <role> --confirm", manifest), nil
-}
-
-func headlessStart(ctx context.Context, location domain.RepositoryLocation, configuration orchestrationconfig.File, arguments []string) (orchestrationEnvelope, error) {
-	if !configuration.Features.Headless {
-		return orchestrationEnvelope{}, errors.New("Headless is default OFF; enable it explicitly in .l7/orchestration.json")
-	}
-	values := map[string]string{}
-	confirmed := false
-	for index := 0; index < len(arguments); index++ {
-		if arguments[index] == "--confirm" {
-			confirmed = true
-			continue
-		}
-		if index+1 >= len(arguments) || values[arguments[index]] != "" {
-			return orchestrationEnvelope{}, errors.New("Headless start option is missing or duplicated")
-		}
-		values[arguments[index]] = arguments[index+1]
-		index++
-	}
-	if !confirmed || values["--run"] == "" || values["--digest"] == "" || values["--owner"] == "" || values["--role"] == "" {
-		return orchestrationEnvelope{}, errors.New("Headless start requires --run, --digest, --owner, --role, and --confirm")
-	}
-	manifest, err := headless.LoadManifest(location.CommonDir, values["--run"])
-	if err != nil {
-		return orchestrationEnvelope{}, err
-	}
-	if manifest.BaseCommit != location.Head {
-		return orchestrationEnvelope{}, errors.New("Headless manifest base is stale; re-plan against the exact current head")
-	}
-	approval, err := headless.Approve(location.CommonDir, manifest, values["--digest"], values["--owner"], values["--role"], time.Now())
-	if err != nil {
-		return orchestrationEnvelope{}, err
-	}
-	executor, err := headlessworker.New(location.Root, location.CommonDir, configuration)
-	if err != nil {
-		return orchestrationEnvelope{}, err
-	}
-	checkpoint, err := headless.NewEngine().Start(ctx, location.CommonDir, manifest, approval, executor)
-	if err != nil {
-		return orchestrationEnvelope{}, err
-	}
-	return passEnvelope("headless start", "L7-HEADLESS-000", checkpoint.State, "Headless approval recorded and execution checkpoint started", checkpoint.Next, checkpoint), nil
-}
-
 func requireOrchestration(root string) (orchestrationconfig.File, error) {
 	configuration, err := orchestrationconfig.Load(root)
 	if errors.Is(err, os.ErrNotExist) {
@@ -581,7 +456,7 @@ func nextForFailure(command string) string {
 	case "cyber":
 		return "repair the reported isolation or policy blocker and retry"
 	case "headless":
-		return "run l7 headless status and preserve the existing checkpoint"
+		return "run l7 crew plan --objective <file.md>"
 	case "crew":
 		return "run l7 crew status; crew state and worktrees are preserved"
 	case "plugin":

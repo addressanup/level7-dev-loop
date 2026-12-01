@@ -58,10 +58,11 @@ func (state CrewState) Active() bool {
 }
 
 // HoldsScope reports whether a ship task in this state owns its write scope.
-// An attached task is being edited by its owner, and an open pull request is
-// not yet in the base branch, so both keep the scope without a worker slot.
+// Active, attached, open-PR, paused, and decision-pending tasks still have an
+// unmerged worktree that can be resumed or retried, so they keep their scope
+// without necessarily occupying a worker slot.
 func (state CrewState) HoldsScope() bool {
-	return state.Active() || state == CrewAttached || state == CrewPROpen
+	return state.Active() || state == CrewAttached || state == CrewPROpen || state == CrewNeedsDecision || state == CrewPaused
 }
 
 func (state CrewState) Terminal() bool { return state == CrewDone || state == CrewCancelled }

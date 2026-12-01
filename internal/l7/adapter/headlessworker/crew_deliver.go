@@ -142,7 +142,7 @@ func (executor CrewExecutor) ciRepair(ctx context.Context, plan domain.CrewPlan,
 			}
 		}
 	}
-	progress.Stage, progress.RepairRounds, progress.ReviewedCommit, progress.Feedback = stageRepairing, 0, "", bounded(feedback, maxFeedbackBytes)
+	progress.Stage, progress.RepairRounds, progress.ReviewRepairRounds, progress.ReviewedCommit, progress.Feedback = stageRepairing, 0, 0, "", bounded(feedback, maxFeedbackBytes)
 	if err := executor.saveCrewProgress(plan, progress); err != nil {
 		return failed("worker-checkpoint", err.Error()), true
 	}
@@ -199,14 +199,25 @@ func (executor CrewExecutor) MergePullRequest(ctx context.Context, plan domain.C
 	case pull.MergeState != "CLEAN":
 		return crew.Outcome{}, fmt.Errorf("GitHub reports pull request #%d as %s, not clean to merge", pull.Number, strings.ToLower(pull.MergeState))
 	}
-	if err := client.Merge(ctx, pull.Number, executor.configuration.EffectiveCrew().MergeMethod, head); err != nil {
+	queued, err := client.MergeWithStatus(ctx, pull.Number, executor.configuration.EffectiveCrew().MergeMethod, head)
+	if err != nil {
 		return crew.Outcome{}, err
 	}
 	merged, err := client.View(ctx, pull.Number)
-	if err != nil || merged.State != "MERGED" {
-		return crew.Outcome{}, fmt.Errorf("gh reported a merge, but pull request #%d is not merged", pull.Number)
+	if err != nil {
+		return crew.Outcome{}, fmt.Errorf("gh reported a merge, but pull request #%d could not be inspected: %w", pull.Number, err)
 	}
-	return crew.Outcome{Kind: crew.OutcomeMerged, CandidateCommit: head, Message: fmt.Sprintf("merged pull request #%d at %s", pull.Number, short(head))}, nil
+	if merged.State == "MERGED" {
+		return crew.Outcome{Kind: crew.OutcomeMerged, CandidateCommit: head, Message: fmt.Sprintf("merged pull request #%d at %s", pull.Number, short(head))}, nil
+	}
+	if merged.State == "OPEN" && merged.Head == head && (queued || merged.MergeState == "QUEUED" || merged.AutoMerge) {
+		return crew.Outcome{
+			Kind: crew.OutcomeDelivered, PullRequest: pull.Number, PullRequestURL: pull.URL,
+			CandidateCommit: head, Verification: "passed",
+			Message: fmt.Sprintf("queued pull request #%d at %s in the merge queue", pull.Number, short(head)),
+		}, nil
+	}
+	return crew.Outcome{}, fmt.Errorf("gh reported a merge, but pull request #%d is not merged", pull.Number)
 }
 
 func checkSummary(summary string, failing []string, checks []forge.Check) string {

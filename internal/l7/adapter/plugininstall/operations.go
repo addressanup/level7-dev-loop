@@ -160,11 +160,6 @@ func (manager *Manager) mutateHosts(ctx context.Context, request Request, hosts 
 			hostReport.Host = string(host)
 		}
 		report.Hosts = append(report.Hosts, hostReport)
-		if mutated {
-			if err := saveState(manager.layout, state); err != nil {
-				return Report{}, fmt.Errorf("host change succeeded but installer state could not be saved: %w", err)
-			}
-		}
 	}
 	if changed {
 		pointed, err := manager.pointCLI(state)
@@ -276,6 +271,9 @@ func (manager *Manager) applyHost(ctx context.Context, state *State, host plugin
 					}
 					record.Pinned, record.Channel = pinned, string(channel)
 					state.Hosts[string(host)] = record
+					if err := saveState(manager.layout, *state); err != nil {
+						return report, false, fmt.Errorf("installer state could not be saved: %w", err)
+					}
 					report.Message = "already at " + record.Version + "; recorded pin/channel change only"
 					return report, true, nil
 				}
@@ -316,9 +314,6 @@ func (manager *Manager) applyHost(ctx context.Context, state *State, host plugin
 	}
 	report.Root = root
 	to := &Registration{Version: targetVersion, Root: root, Marketplace: receipt.Marketplace, Plugin: receipt.Plugin}
-	if err := manager.switchRegistration(ctx, port, executable, operation, from, to, observation); err != nil {
-		return report, false, err
-	}
 	next := HostRecord{
 		Version: targetVersion, Channel: string(channel), Pinned: pinned, Root: root, Receipt: receiptPath,
 		Marketplace: receipt.Marketplace, Plugin: receipt.Plugin, Scope: pluginhost.Scope, HostVersion: hostVersion,
@@ -331,7 +326,21 @@ func (manager *Manager) applyHost(ctx context.Context, state *State, host plugin
 		next.Previous = record.Previous
 		next.AcceptedUnsigned, next.AcceptedUnqualified = record.AcceptedUnsigned || request.AcceptUnsigned, record.AcceptedUnqualified || request.AcceptUnqualified
 	}
-	state.Hosts[string(host)] = next
+	commitState := func() error {
+		state.Hosts[string(host)] = next
+		if err := saveState(manager.layout, *state); err != nil {
+			if managed {
+				state.Hosts[string(host)] = record
+			} else {
+				delete(state.Hosts, string(host))
+			}
+			return fmt.Errorf("host change succeeded but installer state could not be saved: %w", err)
+		}
+		return nil
+	}
+	if err := manager.switchRegistration(ctx, port, executable, operation, from, to, observation, commitState); err != nil {
+		return report, false, err
+	}
 	commit := target.resolved.Contract.SourceCommit[:12]
 	switch {
 	case repair:
@@ -452,18 +461,23 @@ func (manager *Manager) Rollback(ctx context.Context, request Request) (Report, 
 	}
 	from := &Registration{Version: record.Version, Root: record.Root, Marketplace: record.Marketplace, Plugin: record.Plugin}
 	to := &Registration{Version: record.Previous.Version, Root: record.Previous.Root, Marketplace: receipt.Marketplace, Plugin: receipt.Plugin}
-	if err := manager.switchRegistration(ctx, port, executable, "rollback", from, to, observation); err != nil {
-		return Report{}, err
-	}
 	current := record.retained()
-	state.Hosts[string(host)] = HostRecord{
+	nextRecord := HostRecord{
 		Version: record.Previous.Version, Channel: record.Channel, Pinned: true, Root: record.Previous.Root, Receipt: record.Previous.Receipt,
 		Marketplace: receipt.Marketplace, Plugin: receipt.Plugin, Scope: pluginhost.Scope, HostVersion: hostVersion,
 		InstalledAtUTC: manager.options.Now().UTC().Format(time.RFC3339), AcceptedUnsigned: record.AcceptedUnsigned, AcceptedUnqualified: record.AcceptedUnqualified,
 		Previous: &current,
 	}
-	if err := saveState(manager.layout, state); err != nil {
-		return Report{}, fmt.Errorf("rollback succeeded but installer state could not be saved: %w", err)
+	commit := func() error {
+		state.Hosts[string(host)] = nextRecord
+		if err := saveState(manager.layout, state); err != nil {
+			state.Hosts[string(host)] = record
+			return fmt.Errorf("rollback succeeded but installer state could not be saved: %w", err)
+		}
+		return nil
+	}
+	if err := manager.switchRegistration(ctx, port, executable, "rollback", from, to, observation, commit); err != nil {
+		return Report{}, err
 	}
 	hostReport.Outcome = "rolled-back"
 	hostReport.Message = fmt.Sprintf("rolled %s back from %s to retained %s and pinned it there; %s stays retained to roll forward", host, record.Version, record.Previous.Version, record.Version)
@@ -523,12 +537,16 @@ func (manager *Manager) Uninstall(ctx context.Context, request Request) (Report,
 		return Report{}, err
 	}
 	from := &Registration{Version: record.Version, Root: record.Root, Marketplace: record.Marketplace, Plugin: record.Plugin}
-	if err := manager.switchRegistration(ctx, port, executable, "uninstall", from, nil, observation); err != nil {
-		return Report{}, err
+	commit := func() error {
+		delete(state.Hosts, string(host))
+		if err := saveState(manager.layout, state); err != nil {
+			state.Hosts[string(host)] = record
+			return fmt.Errorf("uninstall succeeded but installer state could not be saved: %w", err)
+		}
+		return nil
 	}
-	delete(state.Hosts, string(host))
-	if err := saveState(manager.layout, state); err != nil {
-		return Report{}, fmt.Errorf("uninstall succeeded but installer state could not be saved: %w", err)
+	if err := manager.switchRegistration(ctx, port, executable, "uninstall", from, nil, observation, commit); err != nil {
+		return Report{}, err
 	}
 	hostReport.Outcome = "uninstalled"
 	hostReport.Message = fmt.Sprintf("removed the Level 7 plugin and marketplace registration from %s", host)

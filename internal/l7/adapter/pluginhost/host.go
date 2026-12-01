@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -365,16 +364,10 @@ func lastJSONValue(output []byte) []byte {
 	return nil
 }
 
-// hostEnvironment keeps the minimal environment plus the hosts' own
-// configuration-location variables so an isolated profile can be targeted.
+// hostEnvironment keeps the minimal environment, which already preserves
+// host configuration-location variables (CODEX_HOME, CLAUDE_CONFIG_DIR, XDG_*).
 func hostEnvironment() []string {
-	values := processadapter.MinimalEnvironment()
-	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"} {
-		if value := os.Getenv(key); value != "" && !strings.ContainsAny(value, "\x00\r\n") {
-			values = append(values, key+"="+value)
-		}
-	}
-	return values
+	return processadapter.MinimalEnvironment()
 }
 
 func diagnostic(output []byte) string {

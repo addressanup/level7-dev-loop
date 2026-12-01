@@ -21,16 +21,8 @@ func TestResultExitCode(t *testing.T) {
 	}
 }
 
-func TestResultSchemaChangesWhenWaveFourAddsReadinessDetails(t *testing.T) {
+func TestResultSchemaRemainsFour(t *testing.T) {
 	if ResultSchema != 4 {
 		t.Fatalf("ResultSchema=%d, want 4", ResultSchema)
-	}
-}
-
-func TestExecutionCommandsAreExplicit(t *testing.T) {
-	for _, command := range []Command{CommandRun, CommandVerify, CommandReview, CommandReady, CommandMerge} {
-		if command == "" {
-			t.Fatal("execution command is empty")
-		}
 	}
 }

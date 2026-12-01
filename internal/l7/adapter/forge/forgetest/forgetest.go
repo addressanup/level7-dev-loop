@@ -44,6 +44,7 @@ type Merge struct {
 
 type State struct {
 	Unauthenticated bool              `json:"unauthenticated"`
+	QueueMerges     bool              `json:"queue_merges,omitempty"`
 	Heads           map[string]string `json:"heads"`
 	PullRequests    []PullRequest     `json:"pull_requests"`
 	Merges          []Merge           `json:"merges"`
@@ -165,6 +166,11 @@ func handle(state *State, arguments []string, stdout, stderr io.Writer) int {
 			if _, ok := flags["--"+candidate]; ok {
 				method = candidate
 			}
+		}
+		if state.QueueMerges {
+			state.Merges = append(state.Merges, Merge{Number: number, Method: method, Head: pull.HeadRefOid})
+			fmt.Fprintf(stdout, "Pull request #%d has been added to the merge queue\n", number)
+			return 0
 		}
 		pull.State, pull.MergeCommit = "MERGED", map[string]any{"oid": strings.Repeat("f", 40)}
 		state.Merges = append(state.Merges, Merge{Number: number, Method: method, Head: pull.HeadRefOid})

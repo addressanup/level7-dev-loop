@@ -109,6 +109,171 @@ func TestRemediationIsSeparateTierThreeBrief(t *testing.T) {
 	}
 }
 
+func TestGoASTDetectsRealIssuesAndIgnoresComments(t *testing.T) {
+	src := `package sample
+
+import (
+	"crypto/md5"
+	"crypto/tls"
+	"database/sql"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"text/template"
+)
+
+// Comment mentioning exec.Command("sh", "-c", x) and InsecureSkipVerify: true must not trigger.
+func handler(db *sql.DB, user string) {
+	_ = md5.New()
+	_ = http.MethodGet
+	_ = template.New("t")
+	_ = &tls.Config{InsecureSkipVerify: true}
+	_ = exec.Command("bash", "-c", user)
+	_, _ = db.Query("SELECT * FROM users WHERE name = '" + user + "'")
+	_, _ = db.Exec(fmt.Sprintf("DELETE FROM items WHERE id = %s", user))
+	_ = os.WriteFile("out.txt", []byte("x"), 0o777)
+}
+`
+	findings := scan("sample.go", []byte(src))
+	gotCWE := map[string]int{}
+	for _, f := range findings {
+		if f.Line == 14 {
+			t.Fatalf("comment line triggered false positive: %#v", f)
+		}
+		gotCWE[f.CWE]++
+	}
+	for _, want := range []string{"CWE-327", "CWE-79", "CWE-295", "CWE-78", "CWE-89", "CWE-732"} {
+		if gotCWE[want] == 0 {
+			t.Fatalf("missing expected Go AST finding %s; got=%v findings=%#v", want, gotCWE, findings)
+		}
+	}
+	if gotCWE["CWE-89"] != 2 {
+		t.Fatalf("expected 2 SQLi findings (+ concat and fmt.Sprintf), got %d", gotCWE["CWE-89"])
+	}
+}
+
+func TestSecretsAndMultiLanguageSASTRules(t *testing.T) {
+	// Construct synthetic token patterns dynamically so this test file itself does not look like a leaked secret.
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	ghToken := "ghp_" + strings.Repeat("a", 36)
+	secretFindings := scan("config.txt", []byte("key="+awsKey+"\ntok="+ghToken+"\n"))
+	if len(secretFindings) != 2 || secretFindings[0].CWE != "CWE-798" || secretFindings[1].CWE != "CWE-798" {
+		t.Fatalf("expected 2 secret findings, got %#v", secretFindings)
+	}
+
+	jsSrc := `
+// dangerouslySetInnerHTML comment must not trigger
+export function render(html) {
+  const el = { dangerouslySetInnerHTML: { __html: html } };
+  const fn = new Function("return " + html);
+  const tls = { rejectUnauthorized: false };
+  return [el, fn, tls];
+}
+`
+	jsFindings := scan("web/app.tsx", []byte(jsSrc))
+	jsCWE := map[string]bool{}
+	for _, f := range jsFindings {
+		jsCWE[f.CWE] = true
+	}
+	for _, want := range []string{"CWE-79", "CWE-95", "CWE-295"} {
+		if !jsCWE[want] {
+			t.Fatalf("missing JS finding %s; got=%#v", want, jsFindings)
+		}
+	}
+
+	pySrc := `
+import pickle, subprocess, yaml
+subprocess.run(cmd, shell=True)
+pickle.loads(payload)
+yaml.load(raw)
+yaml.load(raw, Loader=yaml.SafeLoader)
+`
+	pyFindings := scan("scripts/run.py", []byte(pySrc))
+	if len(pyFindings) != 3 {
+		t.Fatalf("expected 3 Python findings (SafeLoader must not trigger), got %d: %#v", len(pyFindings), pyFindings)
+	}
+}
+
+func TestGitHubWorkflowChecksAndPinnedActionWithComment(t *testing.T) {
+	wf := `name: CI
+on:
+  pull_request_target:
+permissions: write-all
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - run: |
+          echo "PR: ${{ github.event.pull_request.title }}"
+`
+	findings := scan(".github/workflows/ci.yml", []byte(wf))
+	got := map[string]int{}
+	for _, f := range findings {
+		if strings.Contains(f.Title, "not pinned") {
+			t.Fatalf("pinned action with inline comment falsely flagged: %#v", f)
+		}
+		got[f.CWE]++
+	}
+	for _, want := range []string{"CWE-269", "CWE-829", "CWE-94"} {
+		if got[want] == 0 {
+			t.Fatalf("missing workflow finding %s; got=%#v", want, findings)
+		}
+	}
+}
+
+func TestOptionalGosecIntegrationIngestsAndDeduplicates(t *testing.T) {
+	root := repository(t)
+	write(t, root, "go.mod", "module example.com/demo\n\ngo 1.26.0\n")
+	write(t, root, "danger.go", "package danger\nimport \"os/exec\"\nfunc run(x string) {\n\t_ = exec.Command(\"sh\", \"-c\", x)\n}\n")
+	git(t, root, "add", "go.mod", "danger.go")
+	git(t, root, "-c", "user.name=L7", "-c", "user.email=l7@example.invalid", "commit", "-q", "-m", "module")
+	commonDir := common(t, root)
+	realResolve := processadapter.Resolve
+	realRun := (processadapter.Runner{}).Run
+	gosecJSON := `{"Issues":[` +
+		`{"severity":"HIGH","confidence":"HIGH","cwe":{"id":"78"},"rule_id":"G204","details":"Subprocess launched with variable","file":"` + filepath.Join(root, "danger.go") + `","line":"4"},` +
+		`{"severity":"MEDIUM","confidence":"HIGH","cwe":{"id":"330"},"rule_id":"G404","details":"Use of weak random number generator","file":"` + filepath.Join(root, "danger.go") + `","line":"5"}` +
+		`]}`
+	adapter := NewWith(
+		func(name string) (processadapter.Executable, error) {
+			if name == "gosec" {
+				return processadapter.Executable{Path: "/usr/local/bin/gosec", Digest: strings.Repeat("c", 64)}, nil
+			}
+			return realResolve(name)
+		},
+		func(ctx context.Context, req processadapter.Request) (processadapter.Result, error) {
+			if filepath.Base(req.Executable) == "gosec" {
+				return processadapter.Result{ExitCode: 1, Stdout: []byte(gosecJSON)}, nil
+			}
+			return realRun(ctx, req)
+		},
+		func() time.Time { return time.Date(2026, 8, 31, 0, 0, 0, 0, time.UTC) },
+	)
+	report, err := adapter.Audit(context.Background(), root, commonDir, orchestrationconfig.Default(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Findings) != 2 {
+		t.Fatalf("expected 2 deduplicated findings (CWE-78 deduped + CWE-330 from gosec), got %d: %#v", len(report.Findings), report.Findings)
+	}
+	hasGoAST, hasGosec := false, false
+	for _, cov := range report.Coverage {
+		if cov == "go-ast" {
+			hasGoAST = true
+		}
+		if cov == "gosec" {
+			hasGosec = true
+		}
+	}
+	if !hasGoAST || !hasGosec {
+		t.Fatalf("expected truthful go-ast + gosec coverage, got %v", report.Coverage)
+	}
+}
+
 func domainReport() domain.SecurityReport {
 	return domain.SecurityReport{Schema: domain.OrchestrationSchema, ID: "cyber-report", RepositoryHead: strings.Repeat("a", 40), Findings: []domain.SecurityFinding{{ID: "CYBER-1", Path: "main.go", Line: 1, Title: "Issue", Remediation: "Fix it.", VerificationTest: "Test it."}}}
 }

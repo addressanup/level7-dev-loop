@@ -1,57 +1,5 @@
 package domain
 
-const EvidenceSchema = 1
-const VerificationEvidenceSchema = 2
-
-type Provider string
-
-const (
-	ProviderCodex  Provider = "codex"
-	ProviderClaude Provider = "claude"
-)
-
-func (provider Provider) Valid() bool {
-	return provider == ProviderCodex || provider == ProviderClaude
-}
-
-func OtherProvider(provider Provider) (Provider, bool) {
-	switch provider {
-	case ProviderCodex:
-		return ProviderClaude, true
-	case ProviderClaude:
-		return ProviderCodex, true
-	default:
-		return "", false
-	}
-}
-
-type ProviderRole string
-
-const (
-	RoleImplementer ProviderRole = "implementer"
-	RoleReviewer    ProviderRole = "reviewer"
-)
-
-func (role ProviderRole) Valid() bool {
-	return role == RoleImplementer || role == RoleReviewer
-}
-
-type CapabilityState string
-
-const (
-	CapabilityAvailable   CapabilityState = "available"
-	CapabilityUnavailable CapabilityState = "unavailable"
-	CapabilityDegraded    CapabilityState = "degraded"
-)
-
-type ProviderIdentity struct {
-	Provider   Provider
-	Executable string
-	Version    string
-	Digest     string
-	Capability CapabilityState
-}
-
 type CandidateIdentity struct {
 	Commit string
 	Tree   string
@@ -74,21 +22,6 @@ type CommitRequest struct {
 	MaxCommandSeconds int
 }
 
-type ProviderTask struct {
-	Role               ProviderRole
-	Provider           Provider
-	RepositoryRoot     string
-	ChangeID           string
-	Tier               RiskTier
-	Base               string
-	Candidate          CandidateIdentity
-	Problem            string
-	Scope              []string
-	AcceptanceCriteria []string
-	Risks              []string
-	Rollback           []string
-}
-
 type ReviewDecision string
 
 const (
@@ -98,14 +31,6 @@ const (
 
 func (decision ReviewDecision) Valid() bool {
 	return decision == DecisionGO || decision == DecisionNoGO
-}
-
-type ProviderResponse struct {
-	Identity ProviderIdentity
-	Role     ProviderRole
-	Summary  string
-	Findings []string
-	Decision ReviewDecision
 }
 
 type VerificationCommand struct {
@@ -121,43 +46,6 @@ type CheckResult struct {
 	ExitCode  int
 	Code      string
 	Message   string
-}
-
-type ApprovalBinding struct {
-	ChangeID    string
-	Actor       string
-	Implementer Provider
-	BriefCommit string
-}
-
-type RunEvidence struct {
-	ChangeID      string
-	Provider      ProviderIdentity
-	Parent        CandidateIdentity
-	Candidate     CandidateIdentity
-	PathDigest    string
-	PathCount     int
-	CommitMessage string
-}
-
-type VerificationEvidence struct {
-	ChangeID            string
-	Candidate           CandidateIdentity
-	Result              ReviewDecision
-	Checks              []CheckResult
-	ConfigurationDigest string
-	VerificationCommit  string
-	VerificationTree    string
-}
-
-type ReviewEvidence struct {
-	ChangeID     string
-	Provider     ProviderIdentity
-	Candidate    CandidateIdentity
-	Decision     ReviewDecision
-	Findings     []string
-	ReviewCommit string
-	ReviewTree   string
 }
 
 func ConventionalSubject(value string) bool {
@@ -182,14 +70,4 @@ func ConventionalSubject(value string) bool {
 		}
 	}
 	return value[colon+2] != ' '
-}
-
-func DistinctReviewer(tier RiskTier, implementer, reviewer ProviderIdentity) bool {
-	if !implementer.Provider.Valid() || !reviewer.Provider.Valid() {
-		return false
-	}
-	if tier == TierHighRisk {
-		return implementer.Provider != reviewer.Provider
-	}
-	return true
 }

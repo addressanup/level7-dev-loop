@@ -201,12 +201,19 @@ run_bootstrap "$scratch/home/ok" 0 --host codex --version 1.0.0 --accept-unsigne
 grep -Fq 'already installed' "$scratch/home/ok/output" || fail 'rerun did not reuse the installed CLI'
 grep -Fqx 'plugin install --host codex --version 1.0.0 --accept-unsigned --accept-unqualified' "$scratch/home/ok/level7/l7-invocations.log" || fail 'explicit version was not forwarded as a pin'
 
-# A foreign file at the link path is never replaced.
+# A foreign file at the link path is never replaced and leaves no cli/link record.
 mkdir -p "$scratch/home/foreign/bin"
 printf '#!/bin/sh\necho mine\n' >"$scratch/home/foreign/bin/l7"
 run_bootstrap "$scratch/home/foreign" 1 --host codex --accept-unsigned --accept-unqualified
 grep -Fq 'refusing to replace' "$scratch/home/foreign/output" || fail 'foreign link file was not refused'
 grep -Fq 'echo mine' "$scratch/home/foreign/bin/l7" || fail 'foreign link file was replaced'
+test ! -e "$scratch/home/foreign/level7/cli/link" || fail 'foreign link refusal leaked cli/link'
+
+# Version flag rejects shell metacharacters, whitespace, and injected flags.
+run_bootstrap "$scratch/home/inject1" 1 --host codex --version '1.0.0 --channel prerelease' --accept-unsigned --accept-unqualified
+grep -Fq -- '--version must be' "$scratch/home/inject1/output" || fail 'space/flag injection in --version was accepted'
+run_bootstrap "$scratch/home/inject2" 1 --host codex --version '1.0.0/../../evil' --accept-unsigned --accept-unqualified
+grep -Fq -- '--version must be' "$scratch/home/inject2/output" || fail 'path traversal in --version was accepted'
 
 # Tampered archive bytes fail before extraction.
 cp "$fixtures/level7-dev-loop-$version-codex.zip" "$scratch/codex.zip.orig"

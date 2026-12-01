@@ -369,6 +369,14 @@ type Lock struct {
 }
 
 func AcquireLock(path string) (*Lock, error) {
+	return acquireLock(path, true)
+}
+
+func AcquireSharedLock(path string) (*Lock, error) {
+	return acquireLock(path, false)
+}
+
+func acquireLock(path string, exclusive bool) (*Lock, error) {
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("lock path must be absolute")
 	}
@@ -398,7 +406,11 @@ func AcquireLock(path string) (*Lock, error) {
 	if err := revalidateAnchoredDirectory(root, directory, directoryInfo); err != nil {
 		return fail(err)
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	mode := syscall.LOCK_SH | syscall.LOCK_NB
+	if exclusive {
+		mode = syscall.LOCK_EX | syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(file.Fd()), mode); err != nil {
 		return fail(errors.New("another Level 7 mutation is active"))
 	}
 	return &Lock{file: file, root: root}, nil

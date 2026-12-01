@@ -1,82 +1,14 @@
 package headlessworker
 
 import (
-	"context"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/addressanup/level7-dev-loop/internal/l7/adapter/orchestrationconfig"
 	"github.com/addressanup/level7-dev-loop/internal/l7/domain"
 )
-
-func TestWorkerTransitionsPersistCheckpointAndAppendEvents(t *testing.T) {
-	root, common, _ := workerRepository(t)
-	executor, err := New(root, common, orchestrationconfig.Default())
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifest := domain.HeadlessManifest{ID: "headless-test", Digest: "sha256:" + strings.Repeat("a", 64)}
-	wave := domain.HeadlessWave{ID: "wave-01"}
-	progress, err := executor.loadProgress(manifest, wave)
-	if err != nil {
-		t.Fatal(err)
-	}
-	progress.Worktree = root
-	if err := executor.transition(manifest, wave, &progress, "worktree-ready", "route implementation"); err != nil {
-		t.Fatal(err)
-	}
-	progress.ImplementationSession = "session-1"
-	if err := executor.transition(manifest, wave, &progress, "implementation-complete", "verify candidate"); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := executor.loadProgress(manifest, wave)
-	if err != nil || loaded.Sequence != 2 || loaded.ImplementationSession != "session-1" || loaded.Next != "verify candidate" {
-		t.Fatalf("loaded=%#v err=%v", loaded, err)
-	}
-	for sequence := 1; sequence <= 2; sequence++ {
-		path, _ := executor.progressPath(manifest.ID, wave.ID, fmt.Sprintf("events/%08d.json", sequence))
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("event %d: %v", sequence, err)
-		}
-	}
-}
-
-func TestWorkerAdoptsBoundWorktreeAndRecoversControlledCandidate(t *testing.T) {
-	root, common, base := workerRepository(t)
-	executor, err := New(root, common, orchestrationconfig.Default())
-	if err != nil {
-		t.Fatal(err)
-	}
-	manifest := domain.HeadlessManifest{ID: "headless-test", Digest: "sha256:" + strings.Repeat("b", 64)}
-	wave := domain.HeadlessWave{ID: "wave-01"}
-	worktree, err := executor.worktree(context.Background(), manifest, wave, base, domain.HeadlessCheckpoint{}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(worktree, "src"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(worktree, "src", "feature.go"), []byte("package src\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	workerGit(t, worktree, "add", "src/feature.go")
-	workerGit(t, worktree, "-c", "user.name=Level Seven", "-c", "user.email=l7@example.invalid", "commit", "-q", "-m", "feat(headless): complete wave-01")
-	candidate, recovered := executor.recoverCandidate(context.Background(), worktree, base, wave, []string{"src/**"})
-	if !recovered || len(candidate) != 40 {
-		t.Fatalf("candidate=%q recovered=%t", candidate, recovered)
-	}
-	adopted, err := executor.worktree(context.Background(), manifest, wave, base, domain.HeadlessCheckpoint{}, worktree)
-	if err != nil || adopted != worktree {
-		t.Fatalf("adopted=%q err=%v", adopted, err)
-	}
-	if _, recovered := executor.recoverCandidate(context.Background(), worktree, base, wave, []string{"other/**"}); recovered {
-		t.Fatal("candidate outside the restored scope was accepted")
-	}
-}
 
 func TestRouteForAttemptAdvancesDeterministicallyWithoutSelfReview(t *testing.T) {
 	snapshots := []domain.ProviderSnapshot{

@@ -102,8 +102,39 @@ func TestControlledCommitRetainsHookFailureAndUserWork(t *testing.T) {
 		t.Fatalf("hook-failed Commit() error=%v", err)
 	}
 	after, err := adapter.Pending(context.Background(), repository)
-	if err != nil || strings.Join(after.Paths, "|") != "change.txt" {
-		t.Fatalf("user work after hook failure=%+v error=%v", after, err)
+	if err != nil || strings.Join(after.Paths, "|") != "change.txt" || after.IndexDirty {
+		t.Fatalf("user work after hook failure=%+v error=%v (index should be unstaged cleanly)", after, err)
+	}
+	if err := os.Remove(hook); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := adapter.Commit(context.Background(), commitRequest(after, after.Paths)); err != nil {
+		t.Fatalf("retry Commit() after clearing hook failed: %v", err)
+	}
+}
+
+func TestControlledCommitUsesGlobalGitConfigIdentity(t *testing.T) {
+	repository, base := initializedRepository(t)
+	home := t.TempDir()
+	globalConfig := filepath.Join(home, ".gitconfig")
+	if err := os.WriteFile(globalConfig, []byte("[user]\n\tname = Global Author\n\temail = global@example.invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("GIT_CONFIG_GLOBAL", globalConfig)
+	writeFile(t, filepath.Join(repository, "global.txt"), "from global identity")
+	adapter := testAdapter(t, DefaultMaxOutput, DefaultMaxPaths)
+	pending, err := adapter.Pending(context.Background(), repository)
+	if err != nil {
+		t.Fatal(err)
+	}
+	location, err := adapter.Commit(context.Background(), commitRequest(pending, []string{"global.txt"}))
+	if err != nil || location.Head == base {
+		t.Fatalf("Commit() with global identity=%+v error=%v", location, err)
+	}
+	author := strings.TrimSpace(runGit(t, repository, "show", "--no-patch", "--format=%an <%ae>", location.Head))
+	if author != "Global Author <global@example.invalid>" {
+		t.Fatalf("author = %q, want Global Author <global@example.invalid>", author)
 	}
 }
 

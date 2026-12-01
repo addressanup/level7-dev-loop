@@ -66,8 +66,38 @@ func TestSupervisorStartsDetachedAndStopsOnRequest(t *testing.T) {
 	if err != nil || !running || store.SupervisorRunning() {
 		t.Fatalf("stop running=%t err=%v still=%t", running, err, store.SupervisorRunning())
 	}
+	if _, err := store.LoadSupervisor(); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale supervisor.json remained after stop: %v", err)
+	}
 	if running, err := store.StopSupervisor(time.Second); err != nil || running {
 		t.Fatalf("stopping an idle repository reported running=%t err=%v", running, err)
+	}
+}
+
+func TestSupervisorRunningSharedProbesDoNotContend(t *testing.T) {
+	store, _ := newTestStore(t)
+	if store.SupervisorRunning() {
+		t.Fatal("fresh store reported supervisor running")
+	}
+	lock, err := store.AcquireSupervisor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !store.SupervisorRunning() {
+		t.Fatal("exclusive lock was not detected by SupervisorRunning")
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Multiple concurrent probes on an idle store must all see false.
+	results := make(chan bool, 16)
+	for index := 0; index < 16; index++ {
+		go func() { results <- store.SupervisorRunning() }()
+	}
+	for index := 0; index < 16; index++ {
+		if <-results {
+			t.Fatal("concurrent SupervisorRunning probes contended and reported false positive")
+		}
 	}
 }
 

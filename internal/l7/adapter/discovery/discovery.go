@@ -204,20 +204,21 @@ func (adapter Adapter) discoverClaude(ctx context.Context, id string) domain.Pro
 	// These aliases are candidates only; providers probe verifies them before
 	// routing and stores the resulting snapshot in Git-local state.
 	for _, model := range []struct {
-		id      string
-		cost    int
-		latency int
+		id         string
+		cost       int
+		latency    int
+		capability int
 	}{
-		{id: "haiku", cost: 1, latency: 1},
-		{id: "sonnet", cost: 3, latency: 2},
-		{id: "opus", cost: 5, latency: 4},
+		{id: "haiku", cost: 1, latency: 1, capability: 1},
+		{id: "sonnet", cost: 3, latency: 2, capability: 3},
+		{id: "opus", cost: 5, latency: 4, capability: 5},
 	} {
 		snapshot.Models = append(snapshot.Models, domain.ModelCapability{
 			ID: model.id, DisplayName: "Claude " + model.id, ContextWindow: 200_000,
 			Languages:     []string{"*"},
 			SupportsTools: true, SupportsEditing: true, SupportsResume: true,
 			Efforts:   []domain.ReasoningEffort{domain.EffortLow, domain.EffortMedium, domain.EffortHigh},
-			CostClass: model.cost, LatencyClass: model.latency, Verified: false,
+			CostClass: model.cost, LatencyClass: model.latency, CapabilityClass: model.capability, Verified: false,
 		})
 	}
 	snapshot.Diagnostic = "Claude authenticated; model aliases are candidates pending explicit probe and the catalog is not exhaustive"
@@ -344,7 +345,7 @@ func codexModel(record map[string]any) (domain.ModelCapability, bool) {
 		ID: id, DisplayName: stringValue(record, "displayName", "name"), ContextWindow: window,
 		Languages:     []string{"*"},
 		SupportsTools: true, SupportsEditing: true, SupportsResume: true, Efforts: efforts,
-		CostClass: 3, LatencyClass: 3, Verified: true,
+		CostClass: 3, LatencyClass: 3, CapabilityClass: 3, Verified: true,
 	}, true
 }
 

@@ -1,0 +1,235 @@
+name: Signed macOS and Linux release preparation
+run-name: L7 signed release ${{ inputs.release_tag }} commit=${{ inputs.candidate_commit }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_commit:
+        description: Exact merged main commit (40 lowercase hexadecimal characters)
+        required: true
+        type: string
+      candidate_tree:
+        description: Exact candidate tree (40 lowercase hexadecimal characters)
+        required: true
+        type: string
+      release_version:
+        description: Semantic version to package (for example, 1.2.0)
+        required: true
+        type: string
+      release_tag:
+        description: Matching release tag (for example, v1.2.0)
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: signed-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+jobs:
+  prepare-signed:
+    name: Build, sign, notarize macOS packages and build Linux CLI tarballs
+    runs-on: macos-15
+    environment: signed-release
+    timeout-minutes: 60
+    permissions:
+      artifact-metadata: write
+      attestations: write
+      contents: read
+      id-token: write
+    steps:
+      - name: Validate explicit owner dispatch and release identity
+        env:
+          CANDIDATE_COMMIT: ${{ inputs.candidate_commit }}
+          CANDIDATE_TREE: ${{ inputs.candidate_tree }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_ACTOR" = "$GITHUB_REPOSITORY_OWNER"
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_SHA" = "$CANDIDATE_COMMIT"
+          [[ "$CANDIDATE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CANDIDATE_TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$RELEASE_TAG" = "v$RELEASE_VERSION"
+
+      - name: Check out exact merged candidate without credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.candidate_commit }}
+          fetch-depth: 1
+          path: candidate
+          persist-credentials: false
+
+      - name: Materialize clean source and authenticate pinned toolchain
+        env:
+          CANDIDATE_COMMIT: ${{ inputs.candidate_commit }}
+          CANDIDATE_TREE: ${{ inputs.candidate_tree }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          actual_tree=$(git -C candidate rev-parse "${CANDIDATE_COMMIT}^{tree}")
+          test "$actual_tree" = "$CANDIDATE_TREE"
+          source_root="$RUNNER_TEMP/l7-${RELEASE_TAG}-source"
+          test ! -e "$source_root"
+          mkdir -m 0700 "$source_root"
+          git -C candidate archive --format=tar "$CANDIDATE_COMMIT" | tar -xf - -C "$source_root"
+          test ! -e "$source_root/.git"
+          test -z "$(find "$source_root" -type l -print -quit)"
+          make -C "$source_root" bootstrap-ci GO_VERSION=1.26.7
+
+      - name: Build macOS and Linux binaries
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          source_root="$RUNNER_TEMP/l7-${RELEASE_TAG}-source"
+          make -C "$source_root" distribution GO_VERSION=1.26.7
+          make -C "$source_root" v1-inputs GO_VERSION=1.26.7 \
+            L7_CLI_VERSION="$RELEASE_VERSION" L7_PACKAGE_CHANNEL=stable
+          make -C "$source_root" cli-cross-build GO_VERSION=1.26.7 \
+            L7_CLI_VERSION="$RELEASE_VERSION"
+
+      - name: Import Apple Developer ID certificate and sign macOS binaries
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_DEVELOPER_ID_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+        run: |
+          set -euo pipefail
+          for var in APPLE_DEVELOPER_ID_CERT_P12 APPLE_DEVELOPER_ID_CERT_PASSWORD APPLE_DEVELOPER_ID_IDENTITY
+          do
+            if [ -z "${!var}" ]; then
+              printf 'missing required signing secret in signed-release environment: %s\n' "$var" >&2
+              exit 1
+            fi
+          done
+          source_root="$RUNNER_TEMP/l7-${RELEASE_TAG}-source"
+          keychain="$RUNNER_TEMP/l7-signing.keychain-db"
+          keychain_password=$(openssl rand -hex 32)
+          cert_file="$RUNNER_TEMP/l7-developer-id.p12"
+          umask 077
+          printf '%s' "$APPLE_DEVELOPER_ID_CERT_P12" | base64 --decode > "$cert_file"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 1800 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$cert_file" -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          for relative in darwin-arm64/l7 darwin-arm64/l7-embed darwin-amd64/l7 darwin-amd64/l7-embed
+          do
+            binary="$source_root/build/v1-inputs/$relative"
+            codesign --force --options runtime --timestamp \
+              --keychain "$keychain" \
+              --sign "$APPLE_DEVELOPER_ID_IDENTITY" \
+              "$binary"
+            codesign --verify --strict --verbose=2 "$binary"
+          done
+
+      - name: Package and notarize macOS host archives and package Linux CLI tarballs
+        env:
+          CANDIDATE_COMMIT: ${{ inputs.candidate_commit }}
+          CANDIDATE_TREE: ${{ inputs.candidate_tree }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          for var in APPLE_NOTARY_KEY_P8 APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID
+          do
+            if [ -z "${!var}" ]; then
+              printf 'missing required notarization secret in signed-release environment: %s\n' "$var" >&2
+              exit 1
+            fi
+          done
+          source_root="$RUNNER_TEMP/l7-${RELEASE_TAG}-source"
+          assets="$RUNNER_TEMP/l7-${RELEASE_TAG}-signed-assets"
+          mkdir -m 0700 "$assets"
+          make -C "$source_root" v1-package GO_VERSION=1.26.7 \
+            L7_CLI_VERSION="$RELEASE_VERSION" L7_PACKAGE_CHANNEL=stable
+          umask 077
+          notary_key="$RUNNER_TEMP/l7-notary-key.p8"
+          printf '%s' "$APPLE_NOTARY_KEY_P8" | base64 --decode > "$notary_key"
+          for host in claude codex
+          do
+            archive="$source_root/build/v1-candidate/level7-dev-loop-${RELEASE_VERSION}-${host}.zip"
+            notary_out="$RUNNER_TEMP/notary-${host}.json"
+            xcrun notarytool submit "$archive" \
+              --key "$notary_key" \
+              --key-id "$APPLE_NOTARY_KEY_ID" \
+              --issuer "$APPLE_NOTARY_ISSUER_ID" \
+              --wait \
+              --output-format json > "$notary_out"
+            jq -e '.status == "Accepted"' "$notary_out" >/dev/null
+            cp "$archive" "$assets/"
+          done
+          # Verify Gatekeeper assessment on extracted native host binaries.
+          check_dir="$RUNNER_TEMP/l7-${RELEASE_TAG}-spctl"
+          mkdir -m 0700 "$check_dir"
+          ditto -x -k "$assets/level7-dev-loop-${RELEASE_VERSION}-codex.zip" "$check_dir"
+          spctl --assess --type exec --verbose=4 \
+            "$check_dir/bin/darwin-arm64/l7" \
+            "$check_dir/bin/darwin-arm64/l7-embed"
+          # Package cross-compiled Linux CLI binaries (amd64 and arm64).
+          for arch in amd64 arm64
+          do
+            stage="$RUNNER_TEMP/l7-${RELEASE_TAG}-linux-${arch}"
+            mkdir -m 0700 "$stage"
+            cp "$source_root/build/bin/l7-linux-${arch}" "$stage/l7"
+            chmod 0755 "$stage/l7"
+            cp "$source_root/LICENSE" "$source_root/README.md" "$stage/"
+            COPYFILE_DISABLE=1 tar -czf "$assets/l7-${RELEASE_VERSION}-linux-${arch}.tar.gz" -C "$stage" l7 LICENSE README.md
+          done
+          (cd "$assets" && shasum -a 256 \
+            "level7-dev-loop-${RELEASE_VERSION}-claude.zip" \
+            "level7-dev-loop-${RELEASE_VERSION}-codex.zip" \
+            "l7-${RELEASE_VERSION}-linux-amd64.tar.gz" \
+            "l7-${RELEASE_VERSION}-linux-arm64.tar.gz" > SHA256SUMS)
+          jq -n --sort-keys \
+            --arg version "$RELEASE_VERSION" --arg tag "$RELEASE_TAG" \
+            --arg commit "$CANDIDATE_COMMIT" --arg tree "$CANDIDATE_TREE" \
+            --arg run_id "$GITHUB_RUN_ID" --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+            --arg claude_notary "$(jq -er .id "$RUNNER_TEMP/notary-claude.json")" \
+            --arg codex_notary "$(jq -er .id "$RUNNER_TEMP/notary-codex.json")" \
+            '{schema:1,policy:"signed-macos-and-linux-v1",artifact_state:"signed-notarized-prepared",
+              publication_blocked:true,version:$version,tag:$tag,
+              candidate:{commit:$commit,tree:$tree},
+              workflow:{path:".github/workflows/release-signed.yml",run_id:$run_id,run_attempt:$run_attempt},
+              macos_signing:{developer_id:"VERIFIED",hardened_runtime:true,notarization:{claude:$claude_notary,codex:$codex_notary}},
+              platforms:["darwin/arm64","darwin/amd64","linux/arm64","linux/amd64"]}' \
+            > "$assets/SIGNED-RELEASE-MANIFEST.json"
+
+      - name: Clean up ephemeral signing keychain and key material
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f "$RUNNER_TEMP/l7-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/l7-signing.keychain-db" || true
+          fi
+          rm -f "$RUNNER_TEMP/l7-developer-id.p12" "$RUNNER_TEMP/l7-notary-key.p8"
+
+      - name: Attest exact signed release assets
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/l7-${{ inputs.release_tag }}-signed-assets/*
+
+      - name: Upload exact immutable prepared signed artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: signed-${{ inputs.release_tag }}-${{ inputs.candidate_commit }}
+          path: ${{ runner.temp }}/l7-${{ inputs.release_tag }}-signed-assets/*
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: false
+          retention-days: 7
+
+      - name: Report publication boundary
+        run: |
+          printf '%s\n' 'Prepared Developer ID signed + Apple notarized macOS host packages and Linux amd64/arm64 CLI tarballs with GitHub attestations. Publication remains an explicit owner-controlled step.' >> "$GITHUB_STEP_SUMMARY"

@@ -18,6 +18,7 @@
 #   L7_BIN_DIR  directory for the `l7` link (default ~/.local/bin)
 
 set -eu
+umask 077
 
 repository='addressanup/level7-dev-loop'
 api='https://api.github.com'
@@ -68,10 +69,10 @@ done
 if [ "$channel" = prerelease ] && [ -z "$version" ]; then
 	fail 'the prerelease channel requires an explicit --version'
 fi
-case $version in
-	''|[0-9]*.[0-9]*.[0-9]*) ;;
-	*) fail "--version must be MAJOR.MINOR.PATCH[-prerelease], got $version" ;;
-esac
+if [ -n "$version" ]; then
+	printf '%s\n' "$version" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' \
+		|| fail "--version must be MAJOR.MINOR.PATCH[-prerelease], got $version"
+fi
 
 for tool in curl unzip jq gh; do
 	command -v "$tool" >/dev/null 2>&1 || fail "$tool is required; install it first (gh: https://cli.github.com, no GitHub login is needed)"
@@ -84,12 +85,20 @@ else
 	fail 'shasum or sha256sum is required'
 fi
 gh_version=$(gh --version 2>/dev/null | awk 'NR == 1 { print $3 }')
-case $gh_version in
-	[0-9]*.[0-9]*.[0-9]*) ;;
-	*) fail 'gh --version did not report a version; repair the GitHub CLI installation' ;;
-esac
-newest=$(printf '%s\n%s\n' "$minimum_gh" "$gh_version" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
-[ "$newest" = "$gh_version" ] || fail "gh $gh_version is older than $minimum_gh; update the GitHub CLI"
+printf '%s\n' "$gh_version" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$' \
+	|| fail 'gh --version did not report a version; repair the GitHub CLI installation'
+LC_ALL=C awk -v min="$minimum_gh" -v cur="$gh_version" 'BEGIN {
+	split(min, a, ".");
+	sub(/\+.*/, "", cur);
+	pre = (index(cur, "-") > 0);
+	sub(/-.*/, "", cur);
+	split(cur, b, ".");
+	for (i = 1; i <= 3; i++) {
+		if (b[i]+0 > a[i]+0) exit 0;
+		if (b[i]+0 < a[i]+0) exit 1;
+	}
+	exit (pre ? 1 : 0);
+}' || fail "gh $gh_version is older than $minimum_gh; update the GitHub CLI"
 
 [ "$(uname -s)" = Darwin ] || fail 'Level 7 v1 packages target macOS only'
 case $(uname -m) in
@@ -112,7 +121,7 @@ fetch()
 {
 	# fetch URL FILE: bounded HTTPS download with no credentials; the final
 	# URL of the same request must stay on GitHub's own hosts.
-	final=$(curl --fail --silent --show-error --location --max-redirs 5 --proto '=https' --proto-redir '=https' \
+	final=$(curl --disable --fail --silent --show-error --location --max-redirs 5 --proto '=https' --proto-redir '=https' --tlsv1.2 \
 		--max-filesize 268435456 --connect-timeout 30 --max-time 900 \
 		--header 'Accept: application/vnd.github+json' --header 'X-GitHub-Api-Version: 2022-11-28' \
 		--header 'User-Agent: level7-dev-loop-bootstrap' \
@@ -172,26 +181,29 @@ jq -e --arg name "$manifest_name" '.assets | map(.name) | index($name) != null' 
 # 2. Verify the manifest, then everything the manifest binds.
 fetch "$download/$repository/releases/download/$tag/$manifest_name" "$work/$manifest_name"
 commit=$(jq -er '.candidate.commit' "$work/$manifest_name") || fail 'manifest lacks a source commit'
-case $commit in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;; *) fail 'manifest source commit is invalid' ;; esac
+printf '%s\n' "$commit" | LC_ALL=C grep -Eq '^[0-9a-f]{40}$' || fail 'manifest source commit is invalid'
 [ "$(jq -r '.tag' "$work/$manifest_name")" = "$tag" ] || fail 'manifest tag does not match the release'
 [ "$(jq -r '.workflow.repository' "$work/$manifest_name")" = "$repository" ] || fail 'manifest names another repository'
 if [ "$prerelease" != true ]; then
 	[ "$(jq -r '.workflow.path' "$work/$manifest_name")" = "$workflow" ] || fail 'manifest names another workflow'
 fi
 release_version=$(jq -er '.version' "$work/$manifest_name") || fail 'manifest lacks a version'
+printf '%s\n' "$release_version" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' || fail 'manifest version is invalid'
 attest "$work/$manifest_name" "$manifest_name" "$commit" "$workflow"
 
 if [ "$prerelease" = true ]; then
 	signing=$(jq -r '.developer_id_signing' "$work/$manifest_name")
+	notarization=$signing
 	support=$(jq -r '.support' "$work/$manifest_name")
 	input_digest=$(jq -er --arg path "darwin-$arch/l7" '.unsigned_inputs[] | select(.path == $path) | .sha256' "$work/$manifest_name") || fail 'manifest lacks the CLI input digest'
 else
 	signing=$(jq -r '.qualification.developer_id_signing' "$work/$manifest_name")
+	notarization=$(jq -r '.qualification.apple_notarization' "$work/$manifest_name")
 	support=$(jq -r '.qualification.formal_support' "$work/$manifest_name")
 	input_digest=$(jq -er --arg path "darwin-$arch/l7" '.unsigned_inputs[$path]' "$work/$manifest_name") || fail 'manifest lacks the CLI input digest'
 fi
-if [ "$signing" != PASS ] && [ "$accept_unsigned" != 1 ]; then
-	fail "$tag binaries are UNSIGNED and NOT NOTARIZED (developer_id_signing=$signing); macOS Gatekeeper may block them. Read the release notes, then rerun with --accept-unsigned. Never disable Gatekeeper globally."
+if { [ "$signing" != PASS ] || [ "$notarization" != PASS ]; } && [ "$accept_unsigned" != 1 ]; then
+	fail "$tag binaries are UNSIGNED and NOT NOTARIZED (developer_id_signing=$signing, apple_notarization=$notarization); macOS Gatekeeper may block them. Read the release notes, then rerun with --accept-unsigned. Never disable Gatekeeper globally."
 fi
 if [ "$support" != SUPPORTED ] && [ "$accept_unqualified" != 1 ]; then
 	fail "$tag formal support is $support and release qualification is NOT_RUN. Read the release notes, then rerun with --accept-unqualified."
@@ -224,6 +236,9 @@ unzip -p "$work/$archive_name" "bin/darwin-$arch/l7" >"$work/l7" || fail 'cannot
 chmod 0755 "$work/l7"
 
 # 4. Place the CLI without touching any running binary; link atomically.
+if [ -e "$L7_BIN_DIR/l7" ] && [ ! -L "$L7_BIN_DIR/l7" ]; then
+	fail "$L7_BIN_DIR/l7 exists and is not a Level 7 link; refusing to replace it (set L7_BIN_DIR to another directory)"
+fi
 cli_dir="$L7_HOME/cli/$release_version"
 mkdir -p "$L7_HOME/cli" "$L7_HOME/plugin/cache/$tag" "$L7_BIN_DIR"
 if [ -e "$cli_dir/l7" ] && [ "$(sha256 "$cli_dir/l7")" = "$input_digest" ]; then
@@ -232,21 +247,19 @@ else
 	staged=$(mktemp -d "$L7_HOME/cli/.staging-XXXXXX")
 	cp "$work/l7" "$staged/l7"
 	chmod 0755 "$staged/l7"
-	printf '{\n  "schema": 1,\n  "version": "%s",\n  "arch": "%s",\n  "sha256": "%s",\n  "source_commit": "%s"\n}\n' \
-		"$release_version" "$arch" "$input_digest" "$commit" >"$staged/receipt.json"
+	jq -n --arg version "$release_version" --arg arch "$arch" --arg sha256 "$input_digest" --arg commit "$commit" \
+		'{schema: 1, version: $version, arch: $arch, sha256: $sha256, source_commit: $commit}' >"$staged/receipt.json"
 	if [ -e "$cli_dir" ]; then
 		rm -rf -- "$staged"
 		fail "$cli_dir exists but does not hold the attested CLI; move it away and rerun"
 	fi
 	mv "$staged" "$cli_dir"
 fi
+link_stage=$(mktemp -d "$L7_BIN_DIR/.l7-link.XXXXXX")
+ln -s "$cli_dir/l7" "$link_stage/l7"
+mv -f "$link_stage/l7" "$L7_BIN_DIR/l7"
+rmdir "$link_stage"
 printf '%s\n' "$L7_BIN_DIR/l7" >"$L7_HOME/cli/link"
-if [ -e "$L7_BIN_DIR/l7" ] && [ ! -L "$L7_BIN_DIR/l7" ]; then
-	fail "$L7_BIN_DIR/l7 exists and is not a Level 7 link; refusing to replace it (set L7_BIN_DIR to another directory)"
-fi
-temporary_link="$L7_BIN_DIR/.l7-link-$$"
-ln -s "$cli_dir/l7" "$temporary_link"
-mv -f "$temporary_link" "$L7_BIN_DIR/l7"
 if [ ! -e "$L7_HOME/plugin/cache/$tag/$archive_name" ]; then
 	mv "$work/$archive_name" "$L7_HOME/plugin/cache/$tag/$archive_name"
 fi
@@ -257,15 +270,19 @@ printf 'l7-bootstrap: installed l7 %s (%s, source commit %s) at %s\n' "$release_
 # 5. Install the plugin through the same verified CLI. An explicit --version
 # pins the plugin; otherwise the CLI follows the channel so `update --all`
 # keeps working.
-install_flags=''
-[ -n "$version" ] && install_flags="--version $version"
-[ "$channel" = prerelease ] && install_flags="$install_flags --channel prerelease"
-[ "$accept_unsigned" = 1 ] && install_flags="$install_flags --accept-unsigned"
-[ "$accept_unqualified" = 1 ] && install_flags="$install_flags --accept-unqualified"
+run_plugin_install()
+{
+	target_host=$1
+	set -- plugin install --host "$target_host"
+	if [ -n "$version" ]; then set -- "$@" --version "$version"; fi
+	if [ "$channel" = prerelease ]; then set -- "$@" --channel prerelease; fi
+	if [ "$accept_unsigned" = 1 ]; then set -- "$@" --accept-unsigned; fi
+	if [ "$accept_unqualified" = 1 ]; then set -- "$@" --accept-unqualified; fi
+	L7_HOME="$L7_HOME" "$cli_dir/l7" "$@"
+}
 status=0
 for host in "$@"; do
-	# shellcheck disable=SC2086
-	L7_HOME="$L7_HOME" "$cli_dir/l7" plugin install --host "$host" $install_flags || status=$?
+	run_plugin_install "$host" || status=$?
 done
 
 case ":$PATH:" in

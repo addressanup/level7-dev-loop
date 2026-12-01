@@ -5,10 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/addressanup/level7-dev-loop/internal/l7/adapter/orchestrationconfig"
 )
@@ -34,13 +36,26 @@ func TestMCPNegotiatesVersionAndListsVersionedTools(t *testing.T) {
 	}
 	listed, _ := responses[1].Result.(map[string]any)
 	tools, _ := listed["tools"].([]any)
-	if len(tools) != 7 {
+	if len(tools) != 6 {
 		t.Fatalf("tools=%#v", tools)
 	}
 	for _, raw := range tools {
 		tool, _ := raw.(map[string]any)
 		if !strings.HasPrefix(tool["name"].(string), "l7_v1_") {
 			t.Fatalf("unversioned tool: %#v", tool)
+		}
+		annotations, ok := tool["annotations"].(map[string]any)
+		if !ok {
+			t.Fatalf("missing MCP 2025-11-25 annotations on %s", tool["name"])
+		}
+		for _, hint := range []string{"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"} {
+			if _, ok := annotations[hint].(bool); !ok {
+				t.Fatalf("missing boolean annotation %s on %s", hint, tool["name"])
+			}
+		}
+		outputSchema, ok := tool["outputSchema"].(map[string]any)
+		if !ok || outputSchema["type"] != "object" {
+			t.Fatalf("missing MCP 2025-11-25 outputSchema on %s: %#v", tool["name"], tool["outputSchema"])
 		}
 	}
 	if responses[2].Error == nil || responses[2].Error.Code != -32601 {
@@ -113,6 +128,107 @@ func TestMCPRejectsUnknownToolArguments(t *testing.T) {
 	_, _, err := mcpToolArguments("l7_v1_onboard", map[string]any{"action": "status", "secret": "value"})
 	if err == nil || !strings.Contains(err.Error(), "unknown tool argument") {
 		t.Fatalf("error=%v", err)
+	}
+}
+
+func TestMCPRouteExplainForwardsExplicitFalseFlags(t *testing.T) {
+	command, arguments, err := mcpToolArguments("l7_v1_route_explain", map[string]any{
+		"task":  "analyze-only",
+		"tools": false,
+		"edit":  false,
+	})
+	if err != nil || command != "route" {
+		t.Fatalf("command=%q arguments=%v err=%v", command, arguments, err)
+	}
+	joined := strings.Join(arguments, "|")
+	if !strings.Contains(joined, "--no-tools") || !strings.Contains(joined, "--no-edit") {
+		t.Fatalf("expected --no-tools and --no-edit in %q", joined)
+	}
+	// Verify routeCommand accepts --no-tools, --no-edit, and repeatable --language/--work-kind.
+	repository := cliRepository(t)
+	_, err = executeOrchestration(context.Background(), "route", []string{
+		"explain", "--task", "t1", "--no-tools", "--no-edit",
+		"--language", "go", "--language", "typescript",
+		"--work-kind", "security", "--work-kind", "architecture",
+	}, repository)
+	if err == nil || !strings.Contains(err.Error(), "verified provider snapshot is unavailable") {
+		t.Fatalf("expected flags to parse cleanly up to snapshot lookup, got err=%v", err)
+	}
+	if _, err := executeOrchestration(context.Background(), "route", []string{
+		"explain", "--task", "t1", "--tools", "--no-tools",
+	}, repository); err == nil || !strings.Contains(err.Error(), "conflicting") {
+		t.Fatalf("expected conflicting --tools/--no-tools error, got %v", err)
+	}
+}
+
+func TestMCPHandlesConcurrentToolCallsAndCancellation(t *testing.T) {
+	previous := mcpExecute
+	defer func() { mcpExecute = previous }()
+
+	slowStarted := make(chan struct{})
+	slowCancelled := make(chan struct{})
+	fastDone := make(chan struct{})
+
+	mcpExecute = func(ctx context.Context, command string, arguments []string, cwd string) (orchestrationEnvelope, error) {
+		if command == "crew" && len(arguments) > 0 && arguments[0] == "wait" {
+			close(slowStarted)
+			<-ctx.Done()
+			close(slowCancelled)
+			return orchestrationEnvelope{}, ctx.Err()
+		}
+		if command == "onboard" {
+			defer close(fastDone)
+			return passEnvelope("onboard", "L7-TEST-000", "ok", "fast completed", "done", nil), nil
+		}
+		return passEnvelope(command, "L7-TEST-000", "ok", "ok", "done", nil), nil
+	}
+
+	inReader, inWriter := io.Pipe()
+	outReader, outWriter := io.Pipe()
+	var diagnostic bytes.Buffer
+	exitCode := make(chan int, 1)
+	rawOutCh := make(chan []byte, 1)
+	go func() {
+		data, _ := io.ReadAll(outReader)
+		rawOutCh <- data
+	}()
+	go func() {
+		exitCode <- serveMCP(context.Background(), t.TempDir(), inReader, outWriter, &diagnostic)
+		_ = outWriter.Close()
+	}()
+
+	// 1. Start a blocking call (id 10).
+	_, _ = io.WriteString(inWriter, `{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"l7_v1_crew","arguments":{"action":"wait","timeout":30}}}`+"\n")
+	select {
+	case <-slowStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocking tool call did not start")
+	}
+
+	// 2. Send a fast call (id 11) while id 10 is still blocked; it must complete concurrently.
+	_, _ = io.WriteString(inWriter, `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"l7_v1_onboard","arguments":{"action":"status"}}}`+"\n")
+	select {
+	case <-fastDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("concurrent tool call was head-of-line blocked by slow call")
+	}
+
+	// 3. Cancel id 10 via notifications/cancelled; it must abort and suppress its response.
+	_, _ = io.WriteString(inWriter, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":10,"reason":"test cancel"}}`+"\n")
+	select {
+	case <-slowCancelled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("notifications/cancelled did not cancel in-flight tool call")
+	}
+
+	_ = inWriter.Close()
+	rawOut := <-rawOutCh
+	if code := <-exitCode; code != 0 || diagnostic.Len() != 0 {
+		t.Fatalf("serveMCP code=%d diagnostic=%q", code, diagnostic.String())
+	}
+	responses := decodeMCPResponses(t, rawOut)
+	if len(responses) != 1 || string(responses[0].ID) != "11" {
+		t.Fatalf("expected only response id 11 (id 10 cancelled), got %#v", responses)
 	}
 }
 

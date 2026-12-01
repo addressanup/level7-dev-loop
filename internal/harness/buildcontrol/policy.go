@@ -47,26 +47,37 @@ func (report controllerReport) String() string {
 }
 
 var protectedExact = map[string]bool{
-	".claude-plugin/plugin.json": true,
-	".codex-plugin/plugin.json":  true,
-	"AGENTS.md":                  true,
-	"Makefile":                   true,
-	"marketplace.json":           true,
-	"plugin.json":                true,
-	"references/WORKFLOW.md":     true,
+	".agents/plugins/marketplace.json": true,
+	".claude-plugin/marketplace.json":  true,
+	".claude-plugin/plugin.json":       true,
+	".codex-plugin/plugin.json":        true,
+	".go-version":                      true,
+	"AGENTS.md":                        true,
+	"Makefile":                         true,
+	"go.mod":                           true,
+	"go.sum":                           true,
+	"marketplace.json":                 true,
+	"plugin.json":                      true,
+	"references/WORKFLOW.md":           true,
+	"scripts/l7-bootstrap.sh":          true,
 }
 
 var protectedPrefixes = []string{
 	".github/workflows/",
+	"cmd/l7pack/",
 	"deploy/",
+	"distribution/",
 	"migrations/",
 	"db/migrations/",
 	"harness/",
 	"internal/auth/",
 	"internal/authorization/",
 	"internal/harness/buildcontrol/",
+	"internal/harness/distribution/",
 	"internal/harness/outcomeeval/",
+	"internal/harness/v1candidate/",
 	"internal/security/",
+	"plugins/",
 	"scripts/harness/",
 	"skills/",
 }
@@ -89,7 +100,7 @@ func runController(options controllerOptions) (controllerReport, []finding) {
 	var briefCommit string
 	var briefFindings []finding
 	if options.Tier != tierRoutine {
-		brief, briefCommit, briefFindings = discoverBrief(repository, head, options.ChangeID)
+		brief, briefCommit, briefFindings = discoverBrief(repository, head, options.BaseRef, options.ChangeID)
 	}
 	findings := appendFindings(nil, briefFindings...)
 	tier := options.Tier
@@ -191,14 +202,25 @@ func resolveSignals(repository gitRepository, options controllerOptions) (workfl
 	return signals, findings
 }
 
-func discoverBrief(repository gitRepository, head, requestedID string) (changeBrief, string, []finding) {
+func discoverBrief(repository gitRepository, head, baseRef, requestedID string) (changeBrief, string, []finding) {
 	paths, err := repository.list(head, "docs/artifacts/changes")
 	if err != nil {
 		return changeBrief{}, "", []finding{newFinding("BRIEF-010", "docs/artifacts/changes", err.Error(), "restore readable change briefs")}
 	}
+	order, err := repository.briefCommitOrder(head)
+	if err != nil {
+		return changeBrief{}, "", []finding{newFinding("BRIEF-010", "docs/artifacts/changes", err.Error(), "restore readable change brief history")}
+	}
+	resolvedBase := ""
+	if baseRef != "" && requestedID == "" {
+		if resolved, resolveErr := repository.resolve(baseRef); resolveErr == nil {
+			resolvedBase = resolved
+		}
+	}
 	type candidate struct {
 		brief  changeBrief
 		commit string
+		rank   int
 	}
 	var candidates []candidate
 	var findings []finding
@@ -220,16 +242,26 @@ func discoverBrief(repository gitRepository, head, requestedID string) (changeBr
 			findings = appendFindings(findings, newFinding("BRIEF-012", relative, commitErr.Error(), "retain the brief in Git history"))
 			continue
 		}
+		if resolvedBase != "" && repository.isAncestor(commit, resolvedBase) {
+			continue
+		}
 		if repository.isAncestor(brief.BaseCommit, head) && repository.isAncestor(commit, head) {
 			findings = appendFindings(findings, parseFindings...)
-			candidates = append(candidates, candidate{brief, commit})
+			rank, found := order[commit]
+			if !found {
+				rank = len(order) + 1
+			}
+			candidates = append(candidates, candidate{brief: brief, commit: commit, rank: rank})
 		}
 	}
 	if len(candidates) == 0 {
 		return changeBrief{}, "", findings
 	}
 	sort.Slice(candidates, func(i, j int) bool {
-		return repository.isAncestor(candidates[i].commit, candidates[j].commit) && candidates[i].commit != candidates[j].commit
+		if candidates[i].rank != candidates[j].rank {
+			return candidates[i].rank > candidates[j].rank
+		}
+		return candidates[i].brief.Path < candidates[j].brief.Path
 	})
 	selected := candidates[len(candidates)-1]
 	return selected.brief, selected.commit, findings

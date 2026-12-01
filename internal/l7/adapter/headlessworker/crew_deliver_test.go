@@ -232,6 +232,24 @@ func TestCrewPullRequestMergeChecksEveryPrecondition(t *testing.T) {
 	}
 }
 
+func TestCrewPullRequestMergeHandlesMergeQueueTruthfully(t *testing.T) {
+	fixture := newDeliveryFixture(t)
+	delivered := fixture.deliver(t)
+	head := delivered.CandidateCommit
+	open := domain.CrewCheckpoint{State: domain.CrewPROpen, PullRequest: 1, CandidateCommit: head}
+	state := fixture.state(t)
+	state.QueueMerges = true
+	state.PullRequests[0].MergeStateStatus = "CLEAN"
+	state.PullRequests[0].StatusCheckRollup = []map[string]any{{"__typename": "CheckRun", "name": "test", "status": "COMPLETED", "conclusion": "SUCCESS"}}
+	if err := forgetest.Save(fixture.root, state); err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := fixture.executor.MergePullRequest(context.Background(), fixture.plan, open, head)
+	if err != nil || outcome.Kind != crew.OutcomeDelivered || !strings.Contains(outcome.Message, "merge queue") {
+		t.Fatalf("merge queue outcome = %+v err=%v", outcome, err)
+	}
+}
+
 func TestCrewPullRequestFailedChecksRepairAndPushANewCommit(t *testing.T) {
 	fixture := newDeliveryFixture(t)
 	first := fixture.deliver(t)

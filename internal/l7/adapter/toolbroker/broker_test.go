@@ -280,6 +280,56 @@ func TestReadOnlyReviewerRejectsPatch(t *testing.T) {
 	}
 }
 
+func TestReadOnlyReviewerCanInspectCommittedDiffAndContextFiles(t *testing.T) {
+	root := initializedPatchRepository(t)
+	base := strings.TrimSpace(gitFixtureOutput(t, root, "rev-parse", "HEAD"))
+	if err := os.MkdirAll(filepath.Join(root, "shared"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "shared", "types.go"), []byte("package shared\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "src", "main.go"), []byte("package updated\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitFixtureCommand(t, root, "add", "src/main.go", "shared/types.go")
+	gitFixtureCommand(t, root, "commit", "--quiet", "-m", "update")
+	head := strings.TrimSpace(gitFixtureOutput(t, root, "rev-parse", "HEAD"))
+
+	broker, err := NewReadOnly(root, policy(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Read-only reviewer can read shared/types.go outside writable AllowedPaths (src/**).
+	data, err := broker.Call(context.Background(), "read_file", []byte(`{"path":"shared/types.go","offset":0,"limit":100}`))
+	if err != nil || !strings.Contains(string(data), `"ok":true`) || !strings.Contains(string(data), "package shared") {
+		t.Fatalf("reviewer read outside AllowedPaths failed: %s err=%v", data, err)
+	}
+	// Committed diff returns actual diff between base and head even though working tree is clean.
+	diffArgs, _ := json.Marshal(map[string]string{"base": base, "head": head})
+	data, err = broker.Call(context.Background(), "git_diff", diffArgs)
+	if err != nil || !strings.Contains(string(data), `"ok":true`) || !strings.Contains(string(data), "+package updated") {
+		t.Fatalf("committed git_diff failed: %s err=%v", data, err)
+	}
+	// Invalid SHAs are rejected.
+	data, err = broker.Call(context.Background(), "git_diff", []byte(`{"base":"--option","head":"HEAD"}`))
+	if err != nil || !strings.Contains(string(data), `"ok":false`) {
+		t.Fatalf("unsafe git_diff args accepted: %s err=%v", data, err)
+	}
+}
+
+func gitFixtureOutput(t *testing.T, root string, arguments ...string) string {
+	t.Helper()
+	command := exec.Command("git", arguments...)
+	command.Dir = root
+	command.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1")
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v: %v: %s", arguments, err, output)
+	}
+	return string(output)
+}
+
 func policy() orchestrationconfig.Tools {
 	return orchestrationconfig.Tools{
 		AllowedPaths:    []string{"src/**"},

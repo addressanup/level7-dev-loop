@@ -35,9 +35,17 @@ func qualifyRouteCandidate(task TaskProfile, snapshot ProviderSnapshot, model Mo
 		candidate.Qualified = false
 		candidate.Reasons = append(candidate.Reasons, "provider is not authenticated")
 	}
+	if snapshot.Quota.Limited {
+		candidate.Qualified = false
+		candidate.Reasons = append(candidate.Reasons, "provider quota is currently exhausted")
+	}
 	if !model.Verified {
 		candidate.Qualified = false
 		candidate.Reasons = append(candidate.Reasons, "model capability is not verified")
+	}
+	if minCap := minimumCapability(task); model.CapabilityClass > 0 && model.CapabilityClass < minCap {
+		candidate.Qualified = false
+		candidate.Reasons = append(candidate.Reasons, "model capability class is below task requirement")
 	}
 	if task.ContextTokens > 0 && model.ContextWindow < task.ContextTokens {
 		candidate.Qualified = false
@@ -128,6 +136,15 @@ func supportsLanguage(advertised []string, requested string) bool {
 		}
 	}
 	return false
+}
+
+func minimumCapability(task TaskProfile) int {
+	if task.Complexity == ComplexityC3 || task.Complexity == ComplexityC4 ||
+		task.RiskTier == TierHighRisk || task.IndependentReview ||
+		task.PriorFailures > 0 || highEffortWork(task.WorkKinds) {
+		return 3
+	}
+	return 1
 }
 
 func highEffortWork(kinds []string) bool {

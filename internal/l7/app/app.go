@@ -1,4 +1,4 @@
-// Package app implements Level 7 CLI use cases against the pure domain model.
+// Package app implements Level 7 CLI help and version responses against the pure domain model.
 package app
 
 import (
@@ -15,8 +15,6 @@ const maxCommandBytes = 160
 
 type Application struct {
 	version string
-	cwd     string
-	ports   Ports
 }
 
 func New(version string) Application {
@@ -24,13 +22,6 @@ func New(version string) Application {
 		version = developmentVersion
 	}
 	return Application{version: version}
-}
-
-func NewLifecycle(version, workingDirectory string, ports Ports) Application {
-	application := New(version)
-	application.cwd = workingDirectory
-	application.ports = ports
-	return application
 }
 
 func (application Application) Execute(ctx context.Context, command domain.Command) domain.Result {
@@ -44,33 +35,16 @@ func (application Application) ExecuteRequest(ctx context.Context, request domai
 
 	switch request.Command {
 	case domain.CommandHelp:
-		result := application.result(domain.OutcomePass, "L7-CLI-000", string(request.Command), "available", "Level 7 multi-host orchestration development candidate", "run l7 onboard --status")
+		result := application.result(domain.OutcomePass, "L7-CLI-000", string(request.Command), "available", "Level 7 multi-host orchestration engine", "run l7 onboard --status")
 		result.Details = []string{
 			"Usage: l7 <command> [options] [--json]",
-			"Orchestration: onboard, providers, route, sync, cyber, headless, mcp",
+			"Orchestration: onboard, providers, route, sync, cyber, crew, mcp",
 			"Plugin installer: plugin install|update|status|rollback|uninstall (l7 plugin --help)",
-			"Lifecycle compatibility: adopt, brief, run, verify, review, ready, merge, status",
-			"All v1 features remain default OFF until l7 onboard --apply; Headless requires a separately confirmed manifest digest.",
+			"All v1 features remain default OFF until l7 onboard --apply; Crew requires a separately confirmed digest.",
 		}
 		return result
 	case domain.CommandVersion:
-		return application.result(domain.OutcomePass, "L7-CLI-000", string(request.Command), "available", "Level 7 multi-host orchestration development candidate", "run l7 onboard --status")
-	case domain.CommandAdopt:
-		return application.adopt(ctx, request)
-	case domain.CommandBrief:
-		return application.createBrief(ctx, request)
-	case domain.CommandStatus:
-		return application.status(ctx, request)
-	case domain.CommandRun:
-		return application.runChange(ctx, request)
-	case domain.CommandVerify:
-		return application.verifyChange(ctx, request)
-	case domain.CommandReview:
-		return application.reviewChange(ctx, request)
-	case domain.CommandReady:
-		return application.readyChange(ctx, request)
-	case domain.CommandMerge:
-		return application.mergeChange(ctx, request)
+		return application.result(domain.OutcomePass, "L7-CLI-000", string(request.Command), "available", "Level 7 multi-host orchestration engine", "run l7 onboard --status")
 	default:
 		return application.Invalid(string(request.Command), "unknown command")
 	}

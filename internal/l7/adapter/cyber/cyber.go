@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -68,6 +69,7 @@ func (adapter Adapter) Audit(ctx context.Context, root, common string, configura
 		return domain.SecurityReport{}, errors.New("Cyber cannot enumerate tracked files")
 	}
 	findings := []domain.SecurityFinding{}
+	hasGoAST := false
 	for _, relative := range splitNUL(result.Stdout) {
 		path, pathErr := safePath(physical, relative)
 		if pathErr != nil {
@@ -81,7 +83,19 @@ func (adapter Adapter) Audit(ctx context.Context, root, common string, configura
 		if readErr != nil || bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
 			continue
 		}
-		findings = append(findings, scan(relative, data)...)
+		fileFindings, usedGoAST := scanFile(relative, data)
+		if usedGoAST {
+			hasGoAST = true
+		}
+		findings = append(findings, fileFindings...)
+	}
+	coverage := []string{"builtin-sast", "secrets", "ci-workflows", "iac-containers", "dependencies"}
+	if hasGoAST {
+		coverage = append(coverage, "go-ast")
+	}
+	if gosecFindings, ranGosec := adapter.runGosec(ctx, physical); ranGosec {
+		findings = append(findings, gosecFindings...)
+		coverage = append(coverage, "gosec")
 	}
 	mode, isolation := "read-only", "none"
 	if active {
@@ -94,13 +108,15 @@ func (adapter Adapter) Audit(ctx context.Context, root, common string, configura
 		}
 		findings = append(findings, activeFindings...)
 		mode, isolation = "active", "disposable-container"
+		coverage = append(coverage, "active-container")
 	}
+	findings = dedupeFindings(findings)
 	sortFindings(findings)
 	created := adapter.now().UTC()
 	report := domain.SecurityReport{
 		Schema: domain.OrchestrationSchema, ID: "cyber-" + head[:12] + "-" + created.Format("20060102T150405Z"),
 		RepositoryHead: head, Mode: mode, Isolation: isolation,
-		Coverage:     []string{"attack-surface", "trust-boundaries", "data-flows", "dependencies", "secrets", "sast", "iac-containers", "authentication", "authorization", "exploit-hypotheses"},
+		Coverage:     coverage,
 		Findings:     findings,
 		CreatedAtUTC: created.Format(time.RFC3339), Redacted: false,
 	}
@@ -111,9 +127,85 @@ func (adapter Adapter) Audit(ctx context.Context, root, common string, configura
 	return report, nil
 }
 
+type regexRule struct {
+	pattern     *regexp.Regexp
+	id          string
+	title       string
+	severity    string
+	cwe         string
+	remediation string
+	test        string
+}
+
+var (
+	secretPatterns = []regexRule{
+		{
+			pattern:     regexp.MustCompile(`-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|PGP) )?PRIVATE KEY-----`),
+			id:          "secret-private-key",
+			title:       "Private key committed to source",
+			severity:    "critical",
+			cwe:         "CWE-798",
+			remediation: "Revoke the credential, remove it from history, and use a secret manager.",
+			test:        "secret scanner reports no private key material",
+		},
+		{
+			pattern:     regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
+			id:          "secret-aws-access-key",
+			title:       "AWS access key ID committed to source",
+			severity:    "critical",
+			cwe:         "CWE-798",
+			remediation: "Revoke the IAM key immediately, remove it from history, and migrate to short-lived credentials.",
+			test:        "secret scanner reports no AWS access key identifiers",
+		},
+		{
+			pattern:     regexp.MustCompile(`\b(?:ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,82}|gho_[A-Za-z0-9]{36})\b`),
+			id:          "secret-github-token",
+			title:       "GitHub personal or OAuth token committed to source",
+			severity:    "critical",
+			cwe:         "CWE-798",
+			remediation: "Revoke the GitHub token, purge it from history, and use short-lived OIDC or keychain-backed auth.",
+			test:        "secret scanner reports no GitHub tokens",
+		},
+		{
+			pattern:     regexp.MustCompile(`\b(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-proj-[A-Za-z0-9_-]{20,})\b`),
+			id:          "secret-ai-provider-key",
+			title:       "AI provider API key committed to source",
+			severity:    "critical",
+			cwe:         "CWE-798",
+			remediation: "Revoke the API key, purge it from history, and supply it via environment or OS keychain.",
+			test:        "secret scanner reports no provider API keys",
+		},
+		{
+			pattern:     regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`),
+			id:          "secret-slack-token",
+			title:       "Slack token committed to source",
+			severity:    "critical",
+			cwe:         "CWE-798",
+			remediation: "Revoke the Slack token, purge it from history, and load credentials from a secret manager.",
+			test:        "secret scanner reports no Slack tokens",
+		},
+	}
+	evalPattern                  = regexp.MustCompile(`\beval\s*\(`)
+	workflowExprInjectionPattern = regexp.MustCompile(`\$\{\{\s*github\.(?:head_ref|event\.(?:issue\.(?:title|body)|pull_request\.(?:title|body|head\.(?:ref|label))|comment\.body|review\.body|review_comment\.body|discussion\.(?:title|body)|commits\[[^\]]*\]\.message))\s*\}\}`)
+	workflowPRTargetHeadPattern  = regexp.MustCompile(`github\.event\.pull_request\.head\.(?:sha|ref)`)
+)
+
 func scan(path string, data []byte) []domain.SecurityFinding {
+	findings, _ := scanFile(path, data)
+	return dedupeFindings(findings)
+}
+
+func scanFile(path string, data []byte) ([]domain.SecurityFinding, bool) {
 	findings := []domain.SecurityFinding{}
+	goASTFindings, usedGoAST := scanGoAST(path, data)
+	findings = append(findings, goASTFindings...)
+
 	lines := strings.Split(string(data), "\n")
+	ext := strings.ToLower(filepath.Ext(path))
+	isJS := ext == ".js" || ext == ".jsx" || ext == ".ts" || ext == ".tsx" || ext == ".mjs" || ext == ".cjs"
+	isPy := ext == ".py"
+	isWorkflow := isGitHubWorkflowPath(path)
+
 	type rule struct {
 		marker      string
 		title       string
@@ -121,37 +213,86 @@ func scan(path string, data []byte) []domain.SecurityFinding {
 		cwe         string
 		remediation string
 		test        string
+		scope       string // "", "js", "py", "non-go"
 	}
 	rules := []rule{
-		{"-----BEGIN PRIVATE KEY-----", "Private key committed to source", "critical", "CWE-798", "Revoke the credential, remove it from history, and use a secret manager.", "secret scanner reports no private key material"},
-		{"exec.Command(\"sh\", \"-c\"", "Shell command construction", "high", "CWE-78", "Replace shell composition with an exact executable and argv allowlist.", "adversarial metacharacters cannot alter argv"},
-		{"child_process.exec(", "Shell command execution", "high", "CWE-78", "Use execFile/spawn with fixed argv and validate inputs.", "metacharacter input remains one inert argument"},
-		{"os.system(", "Shell command execution", "high", "CWE-78", "Use subprocess with shell disabled and fixed argv.", "metacharacter input remains inert"},
-		{"eval(", "Dynamic code evaluation", "high", "CWE-95", "Replace dynamic evaluation with a typed parser or explicit dispatch table.", "untrusted input cannot execute code"},
-		{"network_mode: host", "Container host networking enabled", "high", "CWE-668", "Use an isolated internal container network.", "container cannot reach host or Internet"},
-		{"privileged: true", "Privileged container enabled", "critical", "CWE-250", "Remove privileged mode and drop all capabilities.", "container runs non-root with all capabilities dropped"},
-		{"InsecureSkipVerify: true", "TLS certificate verification disabled", "high", "CWE-295", "Use system or explicitly pinned trust roots and verify peer identity.", "invalid and attacker-controlled certificates are rejected"},
-		{"verify=False", "TLS certificate verification disabled", "high", "CWE-295", "Enable certificate and hostname verification.", "invalid and attacker-controlled certificates are rejected"},
-		{"0.0.0.0/0", "Infrastructure rule exposes all IPv4 addresses", "high", "CWE-284", "Restrict the CIDR to the smallest approved trust boundary.", "policy test rejects public ingress and egress"},
-		{"\"Action\": \"*\"", "IAM policy grants wildcard actions", "high", "CWE-269", "Replace wildcard actions with the minimum required permissions.", "policy test rejects wildcard privileges"},
-		{"Access-Control-Allow-Origin", "CORS policy requires trust-boundary review", "medium", "CWE-942", "Use an explicit origin allowlist and credential policy.", "untrusted origins cannot read authenticated responses"},
+		{"exec.Command(\"sh\", \"-c\"", "Shell command construction", "high", "CWE-78", "Replace shell composition with an exact executable and argv allowlist.", "adversarial metacharacters cannot alter argv", "non-go"},
+		{"child_process.exec(", "Shell command execution", "high", "CWE-78", "Use execFile/spawn with fixed argv and validate inputs.", "metacharacter input remains one inert argument", ""},
+		{"os.system(", "Shell command execution", "high", "CWE-78", "Use subprocess with shell disabled and fixed argv.", "metacharacter input remains inert", ""},
+		{"network_mode: host", "Container host networking enabled", "high", "CWE-668", "Use an isolated internal container network.", "container cannot reach host or Internet", ""},
+		{"privileged: true", "Privileged container enabled", "critical", "CWE-250", "Remove privileged mode and drop all capabilities.", "container runs non-root with all capabilities dropped", ""},
+		{"InsecureSkipVerify: true", "TLS certificate verification disabled", "high", "CWE-295", "Use system or explicitly pinned trust roots and verify peer identity.", "invalid and attacker-controlled certificates are rejected", "non-go"},
+		{"verify=False", "TLS certificate verification disabled", "high", "CWE-295", "Enable certificate and hostname verification.", "invalid and attacker-controlled certificates are rejected", ""},
+		{"0.0.0.0/0", "Infrastructure rule exposes all IPv4 addresses", "high", "CWE-284", "Restrict the CIDR to the smallest approved trust boundary.", "policy test rejects public ingress and egress", ""},
+		{"\"Action\": \"*\"", "IAM policy grants wildcard actions", "high", "CWE-269", "Replace wildcard actions with the minimum required permissions.", "policy test rejects wildcard privileges", ""},
+		{"Access-Control-Allow-Origin", "CORS policy requires trust-boundary review", "medium", "CWE-942", "Use an explicit origin allowlist and credential policy.", "untrusted origins cannot read authenticated responses", ""},
+		// JavaScript / TypeScript rules
+		{"dangerouslySetInnerHTML", "Unescaped HTML injection sink (dangerouslySetInnerHTML)", "high", "CWE-79", "Sanitize untrusted HTML with a vetted sanitizer or render structured React elements instead.", "XSS payload renders inert text without script execution", "js"},
+		{".innerHTML =", "Direct DOM innerHTML assignment", "high", "CWE-79", "Use textContent or sanitized DOM construction instead of innerHTML.", "XSS payload renders inert text without script execution", "js"},
+		{".innerHTML=", "Direct DOM innerHTML assignment", "high", "CWE-79", "Use textContent or sanitized DOM construction instead of innerHTML.", "XSS payload renders inert text without script execution", "js"},
+		{"document.write(", "Direct document.write DOM injection sink", "high", "CWE-79", "Replace document.write with safe DOM APIs.", "XSS payload cannot inject markup", "js"},
+		{"new Function(", "Dynamic code construction via Function constructor", "high", "CWE-95", "Replace dynamic Function construction with static functions or a typed parser.", "untrusted input cannot execute arbitrary JavaScript", "js"},
+		{"execSync(", "Shell command execution via execSync", "high", "CWE-78", "Use execFileSync/spawnSync with fixed argv and shell: false.", "metacharacter input remains one inert argument", "js"},
+		{"rejectUnauthorized: false", "TLS certificate verification disabled", "high", "CWE-295", "Remove rejectUnauthorized: false and validate peer certificates against trusted CAs.", "invalid and attacker-controlled certificates are rejected", "js"},
+		{"NODE_TLS_REJECT_UNAUTHORIZED", "Node TLS verification override detected", "high", "CWE-295", "Do not disable Node TLS certificate verification; configure trusted CA certificates instead.", "TLS verification remains enabled in all environments", "js"},
+		// Python rules
+		{"pickle.loads(", "Unsafe Python pickle deserialization", "high", "CWE-502", "Replace pickle with a safe serialization format such as JSON with strict schema validation.", "untrusted serialized payload cannot execute arbitrary code", "py"},
+		{"pickle.load(", "Unsafe Python pickle deserialization", "high", "CWE-502", "Replace pickle with a safe serialization format such as JSON with strict schema validation.", "untrusted serialized payload cannot execute arbitrary code", "py"},
+		{"tempfile.mktemp(", "Insecure temporary file creation (tempfile.mktemp)", "medium", "CWE-377", "Use tempfile.NamedTemporaryFile or tempfile.TemporaryDirectory instead of mktemp.", "temporary files are created atomically with exclusive permissions", "py"},
 	}
+
 	for lineNumber, line := range lines {
+		// Always scan secrets, even inside comments.
+		for _, secret := range secretPatterns {
+			if secret.pattern.MatchString(line) {
+				findings = append(findings, finding(path, lineNumber+1, secret.title, secret.severity, secret.cwe, secret.id, secret.remediation, secret.test))
+			}
+		}
+
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || isCommentLine(trimmed) {
+			continue
+		}
+
 		for _, current := range rules {
+			switch current.scope {
+			case "js":
+				if !isJS {
+					continue
+				}
+			case "py":
+				if !isPy {
+					continue
+				}
+			case "non-go":
+				if usedGoAST {
+					continue
+				}
+			}
 			if strings.Contains(line, current.marker) {
 				findings = append(findings, finding(path, lineNumber+1, current.title, current.severity, current.cwe, current.marker, current.remediation, current.test))
 			}
 		}
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "uses:") || strings.Contains(trimmed, " uses: ") {
-			value := strings.TrimSpace(trimmed[strings.Index(trimmed, "uses:")+5:])
-			if strings.Contains(value, "@") {
-				ref := value[strings.LastIndex(value, "@")+1:]
-				if len(ref) != 40 || !hex(ref) {
-					findings = append(findings, finding(path, lineNumber+1, "GitHub Action is not pinned to a full commit", "medium", "CWE-829", value, "Pin the action to an audited full commit SHA.", "workflow policy rejects mutable action references"))
-				}
+
+		if (isJS || isPy) && evalPattern.MatchString(line) {
+			findings = append(findings, finding(path, lineNumber+1, "Dynamic code evaluation", "high", "CWE-95", "eval(", "Replace dynamic evaluation with a typed parser or explicit dispatch table.", "untrusted input cannot execute code"))
+		}
+		if isPy {
+			if strings.Contains(line, "shell=True") && (strings.Contains(line, "subprocess") || strings.Contains(line, "Popen") || strings.Contains(line, "run(") || strings.Contains(line, "call(") || strings.Contains(line, "check_output(")) {
+				findings = append(findings, finding(path, lineNumber+1, "Python subprocess executed with shell=True", "high", "CWE-78", "py:subprocess-shell-true", "Pass an explicit argv list with shell=False.", "metacharacter input remains one inert argument"))
+			}
+			if strings.Contains(line, "yaml.load(") && !strings.Contains(line, "SafeLoader") && !strings.Contains(line, "CSafeLoader") {
+				findings = append(findings, finding(path, lineNumber+1, "Unsafe Python YAML deserialization (yaml.load without SafeLoader)", "high", "CWE-502", "py:yaml-unsafe-load", "Use yaml.safe_load or specify Loader=yaml.SafeLoader.", "untrusted YAML tags cannot instantiate arbitrary Python objects"))
 			}
 		}
+		if !isWorkflow && (strings.HasPrefix(trimmed, "uses:") || strings.Contains(trimmed, " uses: ")) {
+			if f, ok := checkActionPin(path, lineNumber+1, trimmed); ok {
+				findings = append(findings, f)
+			}
+		}
+	}
+	if isWorkflow {
+		findings = append(findings, scanGitHubWorkflow(path, lines)...)
 	}
 	findings = append(findings, dependencyFindings(path, lines)...)
 	if strings.EqualFold(filepath.Base(path), "Dockerfile") {
@@ -167,7 +308,195 @@ func scan(path string, data []byte) []domain.SecurityFinding {
 			findings = append(findings, finding(path, 1, "Container image may run as root", "medium", "CWE-250", "docker-user", "Declare a numeric non-root USER in the final stage.", "container process UID is non-zero"))
 		}
 	}
+	return findings, usedGoAST
+}
+
+func isCommentLine(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "* ") || trimmed == "*"
+}
+
+func isGitHubWorkflowPath(path string) bool {
+	slashed := filepath.ToSlash(path)
+	lower := strings.ToLower(slashed)
+	return strings.HasPrefix(lower, ".github/workflows/") && (strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".yaml"))
+}
+
+func checkActionPin(path string, lineNumber int, trimmed string) (domain.SecurityFinding, bool) {
+	index := strings.Index(trimmed, "uses:")
+	if index < 0 {
+		return domain.SecurityFinding{}, false
+	}
+	value := strings.TrimSpace(trimmed[index+5:])
+	if comment := strings.Index(value, "#"); comment >= 0 {
+		value = strings.TrimSpace(value[:comment])
+	}
+	value = strings.Trim(value, `"'`)
+	if !strings.Contains(value, "@") || strings.HasPrefix(value, "./") || strings.HasPrefix(value, "docker://") {
+		return domain.SecurityFinding{}, false
+	}
+	ref := value[strings.LastIndex(value, "@")+1:]
+	if len(ref) == 40 && hex(ref) {
+		return domain.SecurityFinding{}, false
+	}
+	return finding(path, lineNumber, "GitHub Action is not pinned to a full commit", "medium", "CWE-829", value, "Pin the action to an audited full commit SHA.", "workflow policy rejects mutable action references"), true
+}
+
+func scanGitHubWorkflow(path string, lines []string) []domain.SecurityFinding {
+	findings := []domain.SecurityFinding{}
+	hasPRTarget := false
+	inRunBlock := false
+	runIndent := 0
+	for index, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if inRunBlock && indent <= runIndent {
+			inRunBlock = false
+		}
+		if strings.HasPrefix(trimmed, "pull_request_target:") || trimmed == "pull_request_target" || strings.Contains(trimmed, "pull_request_target") && strings.HasPrefix(trimmed, "on:") {
+			hasPRTarget = true
+		}
+		if strings.HasPrefix(trimmed, "permissions:") && strings.Contains(strings.ToLower(trimmed), "write-all") {
+			findings = append(findings, finding(path, index+1, "GitHub Actions workflow requests write-all permissions", "high", "CWE-269", "gha:permissions-write-all", "Replace write-all with explicit least-privilege permissions per job.", "workflow policy test enforces minimal GITHUB_TOKEN permissions"))
+		}
+		if strings.HasPrefix(trimmed, "uses:") || strings.Contains(trimmed, " uses: ") {
+			if f, ok := checkActionPin(path, index+1, trimmed); ok {
+				findings = append(findings, f)
+			}
+		}
+		isRunLine := strings.HasPrefix(trimmed, "run:") || strings.HasPrefix(trimmed, "- run:")
+		if isRunLine {
+			after := trimmed[strings.Index(trimmed, "run:")+4:]
+			if strings.HasPrefix(strings.TrimSpace(after), "|") || strings.HasPrefix(strings.TrimSpace(after), ">") {
+				inRunBlock = true
+				runIndent = indent
+			}
+		}
+		if (isRunLine || inRunBlock) && workflowExprInjectionPattern.MatchString(line) {
+			findings = append(findings, finding(path, index+1, "GitHub Actions script injection via untrusted expression in run step", "high", "CWE-94", "gha:script-injection", "Pass untrusted event fields through an explicit step env: variable and quote \"$VAR\" in shell.", "malicious PR title or branch name cannot execute shell commands"))
+		}
+		if hasPRTarget && workflowPRTargetHeadPattern.MatchString(line) {
+			findings = append(findings, finding(path, index+1, "pull_request_target checks out untrusted PR head ref", "critical", "CWE-829", "gha:pr-target-head-checkout", "Do not check out untrusted pull request head code inside a privileged pull_request_target workflow.", "untrusted fork PR cannot access repository secrets or write tokens"))
+		}
+	}
 	return findings
+}
+
+func (adapter Adapter) runGosec(ctx context.Context, physical string) ([]domain.SecurityFinding, bool) {
+	if _, err := os.Stat(filepath.Join(physical, "go.mod")); err != nil {
+		return nil, false
+	}
+	gosec, err := adapter.resolve("gosec")
+	if err != nil {
+		return nil, false
+	}
+	result, err := adapter.run(ctx, processadapter.Request{
+		Executable:     gosec.Path,
+		Arguments:      []string{"-fmt", "json", "-quiet", "./..."},
+		Directory:      physical,
+		Environment:    processadapter.MinimalEnvironment(),
+		MaxOutputBytes: 16 << 20,
+		Timeout:        3 * time.Minute,
+	})
+	if err != nil || (result.ExitCode != 0 && result.ExitCode != 1) || len(bytes.TrimSpace(result.Stdout)) == 0 {
+		return nil, false
+	}
+	var payload struct {
+		Issues []struct {
+			Severity   string `json:"severity"`
+			Confidence string `json:"confidence"`
+			CWE        struct {
+				ID string `json:"id"`
+			} `json:"cwe"`
+			RuleID  string `json:"rule_id"`
+			Details string `json:"details"`
+			File    string `json:"file"`
+			Line    string `json:"line"`
+		} `json:"Issues"`
+	}
+	if err := json.Unmarshal(result.Stdout, &payload); err != nil {
+		return nil, false
+	}
+	findings := make([]domain.SecurityFinding, 0, len(payload.Issues))
+	for _, issue := range payload.Issues {
+		rel := issue.File
+		if filepath.IsAbs(rel) {
+			if computed, relErr := filepath.Rel(physical, rel); relErr == nil && !strings.HasPrefix(computed, "..") {
+				rel = computed
+			}
+		}
+		rel = filepath.ToSlash(filepath.Clean(rel))
+		line := parseLeadingLine(issue.Line)
+		cwe := "CWE-693"
+		if id := strings.TrimSpace(issue.CWE.ID); id != "" {
+			if strings.HasPrefix(strings.ToUpper(id), "CWE-") {
+				cwe = strings.ToUpper(id)
+			} else {
+				cwe = "CWE-" + id
+			}
+		}
+		sev := normalizeSeverity(issue.Severity)
+		title := strings.TrimSpace(issue.Details)
+		if issue.RuleID != "" {
+			title = "gosec " + issue.RuleID + ": " + title
+		}
+		f := finding(rel, line, title, sev, cwe, "gosec:"+issue.RuleID, "Remediate the gosec "+issue.RuleID+" issue and add a regression test.", "gosec reports zero "+issue.RuleID+" issues on "+rel)
+		if conf := strings.ToLower(strings.TrimSpace(issue.Confidence)); conf != "" {
+			f.Confidence = conf
+		}
+		findings = append(findings, f)
+	}
+	return findings, true
+}
+
+func parseLeadingLine(raw string) int {
+	trimmed := strings.TrimSpace(raw)
+	if dash := strings.IndexByte(trimmed, '-'); dash > 0 {
+		trimmed = trimmed[:dash]
+	}
+	value, err := strconv.Atoi(trimmed)
+	if err != nil || value < 1 {
+		return 1
+	}
+	return value
+}
+
+func normalizeSeverity(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "critical":
+		return "critical"
+	case "high":
+		return "high"
+	case "medium":
+		return "medium"
+	default:
+		return "low"
+	}
+}
+
+func dedupeFindings(findings []domain.SecurityFinding) []domain.SecurityFinding {
+	rank := map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3}
+	type key struct {
+		path string
+		line int
+		cwe  string
+	}
+	byKey := make(map[key]int, len(findings))
+	out := make([]domain.SecurityFinding, 0, len(findings))
+	for _, current := range findings {
+		k := key{path: current.Path, line: current.Line, cwe: current.CWE}
+		if existingIdx, ok := byKey[k]; ok {
+			if rank[current.Severity] < rank[out[existingIdx].Severity] {
+				out[existingIdx] = current
+			}
+			continue
+		}
+		byKey[k] = len(out)
+		out = append(out, current)
+	}
+	return out
 }
 
 func dependencyFindings(path string, lines []string) []domain.SecurityFinding {

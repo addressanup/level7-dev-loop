@@ -329,13 +329,54 @@ func TestCrewInterruptedAttemptNamesItsRouteSessionAndWorktree(t *testing.T) {
 }
 
 func TestCrewScopeProtectedRejectsControlPaths(t *testing.T) {
-	for _, pattern := range []string{".github/**", ".github/workflows/ci.yml", ".l7/**", ".l7/orchestration.json", "AGENTS.md", "CLAUDE.md", ".git/**", "config/.env", "secrets/credentials.json"} {
+	for _, pattern := range []string{
+		".github/**", ".github/workflows/ci.yml", ".GitHub/Workflows/ci.yml",
+		".l7/**", ".l7/orchestration.json", ".L7/extra.json",
+		"AGENTS.md", "agents.md", "CLAUDE.md", "Claude.MD",
+		".git/**", ".GIT/config", "config/.env", "secrets/credentials.json",
+	} {
 		if _, found := CrewScopeProtected([]string{"docs/**", pattern}); !found {
 			t.Fatalf("protected scope %q accepted", pattern)
+		}
+		if !strings.HasSuffix(pattern, "/**") && !protected(pattern) {
+			t.Fatalf("runtime protected(%q) returned false", pattern)
 		}
 	}
 	if pattern, found := CrewScopeProtected([]string{"docs/**", "api/**", ".github/ISSUE_TEMPLATE/bug.md"}); found {
 		t.Fatalf("ordinary scope rejected: %q", pattern)
+	}
+}
+
+func TestCrewReviewNoGoExhaustsRepairRoundsAndIncrementsReviewFailures(t *testing.T) {
+	executor, plan, _, _ := crewFixture(t, shipObjective)
+	task := plan.Tasks[0]
+	var implCalls, reviewCalls int
+	executor.provider = func(_ context.Context, worktree string, _ domain.RouteDecision, _, _ string, reviewer bool, _ []string, _ [][]string) (providerResult, error) {
+		if reviewer {
+			reviewCalls++
+			return providerResult{SessionID: "review-1", Summary: "still missing edge case", Decision: domain.DecisionNoGO}, nil
+		}
+		implCalls++
+		writeWorktreeFile(t, worktree, "api/handler.go", "package api // attempt "+strings.Repeat("x", implCalls)+"\n")
+		return providerResult{SessionID: "session-1", Summary: "updated handler"}, nil
+	}
+	executor.verify = func(context.Context, string, []domain.VerificationCommand) ([]domain.CheckResult, string, error) {
+		return []domain.CheckResult{{Name: "crew-01", Passed: true}}, "", nil
+	}
+	outcome, err := executor.Build(context.Background(), plan, task, domain.CrewCheckpoint{})
+	if err != nil || outcome.Kind != crew.OutcomeFailed || !strings.Contains(outcome.Message, "NO_GO") {
+		t.Fatalf("expected bounded review:no-go failure, got outcome=%+v err=%v", outcome, err)
+	}
+	// With RepairRounds=2: initial impl+review plus 2 review-repair cycles = 3 impls and 3 reviews.
+	if implCalls != 3 || reviewCalls != 3 {
+		t.Fatalf("expected 3 implement and 3 review calls (bounded by RepairRounds=2), got impl=%d review=%d", implCalls, reviewCalls)
+	}
+	progress, err := executor.loadCrewProgress(plan, task, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if progress.ReviewFailures != 1 || progress.ReviewRepairRounds != 0 {
+		t.Fatalf("expected ReviewFailures=1 and ReviewRepairRounds=0 after exhaustion, got %+v", progress)
 	}
 }
 
@@ -359,6 +400,10 @@ func TestCrewPromptsCarryTaskContextAndRules(t *testing.T) {
 	review := crewReviewPrompt(task, strings.Repeat("a", 40), strings.Repeat("b", 40))
 	if !strings.Contains(review, "git diff "+strings.Repeat("a", 40)+" "+strings.Repeat("b", 40)) || !strings.Contains(review, "NO_GO") {
 		t.Fatalf("review prompt is incomplete:\n%s", review)
+	}
+	reviewWithDiff := crewReviewPromptWithDiff(task, strings.Repeat("a", 40), strings.Repeat("b", 40), "+fixed line")
+	if !strings.Contains(reviewWithDiff, "```diff") || !strings.Contains(reviewWithDiff, "+fixed line") {
+		t.Fatalf("review prompt with diff omitted inline diff:\n%s", reviewWithDiff)
 	}
 	if strings.Contains(crewScoutPrompt(domain.CrewTask{Title: "x", Objective: "y", AcceptanceCriteria: []string{"z"}}), "You may change") {
 		t.Fatal("scout prompt offered write scope")

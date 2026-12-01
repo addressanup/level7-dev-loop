@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,10 +45,12 @@ type Client struct {
 	resolve func(string) (processadapter.Executable, error)
 	run     func(context.Context, processadapter.Request) (processadapter.Result, error)
 	now     func() time.Time
+	osName  string
 }
 
 func New() Client {
-	transport := &http.Transport{Proxy: nil}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = http.ProxyFromEnvironment
 	return NewWith(&http.Client{Transport: transport, Timeout: 5 * time.Minute, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("gateway redirects are disabled") }}, processadapter.Resolve, (processadapter.Runner{}).Run, time.Now)
 }
 
@@ -61,7 +64,7 @@ func NewWith(httpClient Doer, resolve func(string) (processadapter.Executable, e
 	if now == nil {
 		now = time.Now
 	}
-	return Client{http: httpClient, resolve: resolve, run: run, now: now}
+	return Client{http: httpClient, resolve: resolve, run: run, now: now, osName: runtime.GOOS}
 }
 
 func (client Client) Probe(ctx context.Context, provider orchestrationconfig.Provider) domain.ProviderSnapshot {
@@ -233,12 +236,24 @@ func (client Client) credential(ctx context.Context, reference orchestrationconf
 	if !ok || service == "" || account == "" {
 		return "", errors.New("Keychain reference is invalid")
 	}
-	executable, err := client.resolve("security")
+	var toolName string
+	var toolArgs []string
+	var missingErr string
+	if client.osName == "linux" {
+		toolName = "secret-tool"
+		toolArgs = []string{"lookup", "service", service, "account", account}
+		missingErr = "Linux Secret Service (secret-tool) is unavailable; install libsecret-tools or use source env"
+	} else {
+		toolName = "security"
+		toolArgs = []string{"find-generic-password", "-s", service, "-a", account, "-w"}
+		missingErr = "macOS Keychain client is unavailable"
+	}
+	executable, err := client.resolve(toolName)
 	if err != nil {
-		return "", errors.New("macOS Keychain client is unavailable")
+		return "", errors.New(missingErr)
 	}
 	result, err := client.run(ctx, processadapter.Request{
-		Executable: executable.Path, Arguments: []string{"find-generic-password", "-s", service, "-a", account, "-w"}, Directory: "/",
+		Executable: executable.Path, Arguments: toolArgs, Directory: "/",
 		Environment: processadapter.MinimalEnvironment(), MaxOutputBytes: 64 << 10, Timeout: 10 * time.Second,
 	})
 	if err != nil || result.ExitCode != 0 {
@@ -344,12 +359,18 @@ func decodeEventStream(data []byte) ([]byte, error) {
 		case "content_block_delta":
 			delta, ok := event["delta"].(map[string]any)
 			block := blocks[index]
-			partial, partialOK := delta["partial_json"].(string)
-			if hasIndex && ok && block != nil && partialOK {
-				if block.partial.Len()+len(partial) > 1<<20 {
-					return nil, errors.New("gateway event stream tool input is unbounded")
+			if hasIndex && ok && block != nil {
+				if partial, partialOK := delta["partial_json"].(string); partialOK {
+					if block.partial.Len()+len(partial) > 1<<20 {
+						return nil, errors.New("gateway event stream tool input is unbounded")
+					}
+					block.partial.WriteString(partial)
+				} else if textDelta, textOK := delta["text"].(string); textOK {
+					if block.partial.Len()+len(textDelta) > 1<<20 {
+						return nil, errors.New("gateway event stream text block is unbounded")
+					}
+					block.partial.WriteString(textDelta)
 				}
-				block.partial.WriteString(partial)
 			}
 		case "message_stop":
 			anthropicComplete = true
@@ -382,6 +403,9 @@ func decodeEventStream(data []byte) ([]byte, error) {
 			} else if _, ok := block.value["input"].(map[string]any); !ok {
 				block.value["input"] = map[string]any{}
 			}
+		} else if block.value["type"] == "text" && block.partial.Len() > 0 {
+			existing, _ := block.value["text"].(string)
+			block.value["text"] = existing + block.partial.String()
 		}
 		content = append(content, block.value)
 	}
